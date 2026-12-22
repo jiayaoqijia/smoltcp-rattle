@@ -1,0 +1,946 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The wire formats of the Rust crate `smoltcp` 0.14.0: the Internet checksum, and the headers of Ethernet, ARP, IPv4,
+//! IPv6, UDP, ICMPv4 echo and TCP. Each parser and each emitter is proved to do what `specs/Lib.antt` says.
+//!
+//! A parser takes the bytes of a packet, and gives its representation with the offset of its payload. An emitter
+//! writes a representation into a buffer, and refuses a buffer that is too short instead of panicking.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::marker::Model;
+use core::slice::copy_chunk_at;
+use std::simd::{Simd, u8x32};
+
+/// Why a packet was refused, or a representation not written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// The packet is too short, a length in it is wrong, a checksum fails, or a field has a value that isn't
+    /// supported. The crate has one error, and this is it.
+    Malformed,
+    /// The buffer is too short for the representation, or a length doesn't fit in its field.
+    Exhausted,
+}
+
+/// The address of an IP packet's source or destination, as a number: 32 bits for IPv4, 128 for IPv6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum IpAddress {
+    Ipv4(u32),
+    Ipv6(u128),
+}
+
+// ---- Bytes
+
+fn be16(m: &[u8], a: usize) -> u16
+    requires { a + 2 ≤ length m.now }
+    ensures { result ≡ specs.be16 m.now a }
+{
+    256 * m[a] as u16 + m[a + 1] as u16
+}
+
+fn be32(m: &[u8], a: usize) -> u32
+    requires { a + 4 ≤ length m.now }
+    ensures { result ≡ specs.be32 m.now a }
+{
+    65536 * be16(m, a) as u32 + be16(m, a + 2) as u32
+}
+
+fn be48(m: &[u8], a: usize) -> u64
+    requires { a + 6 ≤ length m.now }
+    ensures { result ≡ specs.be48 m.now a }
+    ensures small { result < 281474976710656 }
+{
+    4294967296 * be16(m, a) as u64 + be32(m, a + 2) as u64
+}
+
+fn be64(m: &[u8], a: usize) -> u64
+    requires { a + 8 ≤ length m.now }
+    ensures { result ≡ specs.be64 m.now a }
+{
+    4294967296 * be32(m, a) as u64 + be32(m, a + 4) as u64
+}
+
+fn be128(m: &[u8], a: usize) -> u128
+    requires { a + 16 ≤ length m.now }
+    ensures { result ≡ specs.be128 m.now a }
+{
+    18446744073709551616 * be64(m, a) as u128 + be64(m, a + 8) as u128
+}
+
+fn put8(m: &mut [u8], a: usize, v: u8)
+    requires { a + 1 ≤ length m.old }
+    ensures value { m.new ≡ specs.put8 m.old a v }
+    ensures size { length m.new ≡ length m.old }
+{
+    m[a] = v;
+}
+
+fn put16(m: &mut [u8], a: usize, v: u16)
+    requires { a + 2 ≤ length m.old }
+    ensures value { m.new ≡ specs.put16 m.old a v }
+    ensures size { length m.new ≡ length m.old }
+{
+    m[a] = (v / 256) as u8;
+    m[a + 1] = (v % 256) as u8;
+}
+
+fn put32(m: &mut [u8], a: usize, v: u32)
+    requires { a + 4 ≤ length m.old }
+    ensures value { m.new ≡ specs.put32 m.old a v }
+    ensures size { length m.new ≡ length m.old }
+{
+    put16(m, a, (v / 65536) as u16);
+    put16(m, a + 2, (v % 65536) as u16);
+}
+
+fn put48(m: &mut [u8], a: usize, v: u64)
+    requires { a + 6 ≤ length m.old }
+    requires small { v < 281474976710656 }
+    ensures value { m.new ≡ specs.put48 m.old a v }
+    ensures size { length m.new ≡ length m.old }
+{
+    put16(m, a, (v / 4294967296) as u16);
+    put32(m, a + 2, (v % 4294967296) as u32);
+}
+
+fn put64(m: &mut [u8], a: usize, v: u64)
+    requires { a + 8 ≤ length m.old }
+    ensures value { m.new ≡ specs.put64 m.old a v }
+    ensures size { length m.new ≡ length m.old }
+{
+    put32(m, a, (v / 4294967296) as u32);
+    put32(m, a + 4, (v % 4294967296) as u32);
+}
+
+fn put128(m: &mut [u8], a: usize, v: u128)
+    requires { a + 16 ≤ length m.old }
+    ensures value { m.new ≡ specs.put128 m.old a v }
+    ensures size { length m.new ≡ length m.old }
+{
+    put64(m, a, (v / 18446744073709551616) as u64);
+    put64(m, a + 8, (v % 18446744073709551616) as u64);
+}
+
+// ---- The Internet checksum
+
+/// One's complement addition of two 16-bit numbers.
+fn add1(a: u16, b: u16) -> u16
+    ensures { result ≡ specs.add1 a b }
+{
+    let s = a as u32 + b as u32;
+    if s > 65535 { (s - 65535) as u16 } else { s as u16 }
+}
+
+/// The one's complement sum of the bytes as big-endian 16-bit words, a word at a time.
+fn data_scalar(bytes: &[u8]) -> u16
+    ensures { result ≡ specs.sum bytes.now }
+{
+    let n = bytes.len();
+    let mut acc: u16 = 0;
+    let mut i: usize = 0;
+    while i + 1 < n {
+        acc = add1(acc, 256 * bytes[i] as u16 + bytes[i + 1] as u16);
+        i = i + 2;
+    }
+    if i < n { add1(acc, 256 * bytes[i] as u16) } else { acc }
+}
+
+/// The 32 lanes after the first `chunks` blocks of 32 bytes: each is the plain sum of the bytes at its place in the
+/// blocks.
+#[total]
+fn lane_sums(bytes: &[u8], chunks: usize) -> Simd<u32, 32>
+    requires { 32 * chunks ≤ length bytes.now }
+    ensures { result ≡ specs.cols chunks bytes.now }
+{
+    let mut acc = Simd::<u32, 32>::splat(0);
+    let mut c: usize = 0;
+    while c < chunks {
+        let v = u8x32::from_array(copy_chunk_at::<u8, 32>(bytes, 32 * c));
+        acc = acc + v.cast::<u32>();
+        c = c + 1;
+    }
+    acc
+}
+
+/// The one's complement sum of 16-bit words whose plain sum is `total`: the sum, folded once.
+#[total]
+fn folded(total: u64) -> u16
+    ensures { result ≡ specs.norm total }
+{
+    if total == 0 { 0 } else { ((total - 1) % 65535 + 1) as u16 }
+}
+
+/// The one's complement sum of the bytes as big-endian 16-bit words, without the final complement, as RFC 1071
+/// defines it. An odd last byte is padded with zero. The bytes go 32 at a time into vector lanes as plain sums, and
+/// the sum of the lanes is folded once at the end.
+pub fn data(bytes: &[u8]) -> u16
+    ensures { result ≡ specs.sum bytes.now }
+{
+    let n = bytes.len();
+    if n >= 536870912 {
+        return data_scalar(bytes);
+    }
+    let chunks = n / 32;
+    let lanes = lane_sums(bytes, chunks).to_array();
+    let mut total: u64 = 0;
+    let mut j: usize = 0;
+    while j < 32 {
+        total = total + if j % 2 == 0 { 256 * lanes[j] as u64 } else { lanes[j] as u64 };
+        j = j + 1;
+    }
+    let mut i: usize = 32 * chunks;
+    while i < n {
+        total = total + if i % 2 == 0 { 256 * bytes[i] as u64 } else { bytes[i] as u64 };
+        i = i + 1;
+    }
+    folded(total)
+}
+
+/// The one's complement sum of several sums.
+pub fn combine(checksums: &[u16]) -> u16
+    ensures { result ≡ specs.combine 0 checksums.now }
+{
+    let mut acc: u16 = 0;
+    for &w in checksums {
+        acc = add1(acc, w);
+    }
+    acc
+}
+
+fn words2(v: u32) -> u16
+    ensures { result ≡ specs.words2 v }
+{
+    add1(add1(0, (v / 65536) as u16), (v % 65536) as u16)
+}
+
+fn words8(v: u128) -> u16
+    ensures { result ≡ specs.words8 v }
+{
+    let mut acc = add1(0, (v / 5192296858534827628530496329220096 % 65536) as u16);
+    acc = add1(acc, (v / 79228162514264337593543950336 % 65536) as u16);
+    acc = add1(acc, (v / 1208925819614629174706176 % 65536) as u16);
+    acc = add1(acc, (v / 18446744073709551616 % 65536) as u16);
+    acc = add1(acc, (v / 281474976710656 % 65536) as u16);
+    acc = add1(acc, (v / 4294967296 % 65536) as u16);
+    acc = add1(acc, (v / 65536 % 65536) as u16);
+    add1(acc, (v % 65536) as u16)
+}
+
+/// The sum of the pseudo-header of TCP and UDP, for addresses of the same family, with the length modulo 2 ^ 16 as
+/// the crate has it. `None` for addresses of two families.
+pub fn pseudo_header(src: IpAddress, dst: IpAddress, protocol: u8, length: u32) -> Option<u16>
+    ensures { result ≡ specs.pseudo_header src dst protocol length }
+{
+    let (s, d) = match (src, dst) {
+        (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => (words2(s), words2(d)),
+        (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) => (words8(s), words8(d)),
+        (IpAddress::Ipv4(_), IpAddress::Ipv6(_)) => return None,
+        (IpAddress::Ipv6(_), IpAddress::Ipv4(_)) => return None,
+    };
+    Some(add1(add1(add1(0, s), d), add1(add1(0, protocol as u16), (length % 65536) as u16)))
+}
+
+// ---- Ethernet II
+
+/// The header of an Ethernet II frame. Addresses are 48-bit numbers, the first byte highest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct EthernetRepr {
+    pub src_addr: u64,
+    pub dst_addr: u64,
+    pub ethertype: u16,
+}
+
+impl Model for EthernetRepr {
+    ghost Value = { specs.EthernetRepr };
+    ghost EthernetRepr = { λ src_addr dst_addr ethertype. record { src_addr = src_addr; dst_addr = dst_addr; ethertype = ethertype } };
+}
+
+impl EthernetRepr {
+    /// The header of a frame of at least 14 bytes, whose payload starts at 14.
+    pub fn parse(frame: &[u8]) -> Result<EthernetRepr, Error>
+        ensures { result ≡ specs.parse_ethernet frame.now }
+    {
+        if frame.len() < 14 {
+            return Err(Error::Malformed);
+        }
+        Ok(EthernetRepr { src_addr: be48(frame, 6), dst_addr: be48(frame, 0), ethertype: be16(frame, 12) })
+    }
+
+    /// Writes the header into the first 14 bytes. Addresses above 48 bits are refused.
+    pub fn emit(&self, frame: &mut [u8]) -> Result<(), Error>
+        ensures {
+            (frame.new, result) ≡ cond (ltb 281474976710655 self.now.src_addr || ltb 281474976710655 self.now.dst_addr)
+                                    (specs.refuse frame.old) (specs.ethernet_into frame.old self.now)
+        }
+    {
+        if self.src_addr > 281474976710655 || self.dst_addr > 281474976710655 || frame.len() < 14 {
+            return Err(Error::Exhausted);
+        }
+        put48(frame, 0, self.dst_addr);
+        put48(frame, 6, self.src_addr);
+        put16(frame, 12, self.ethertype);
+        Ok(())
+    }
+}
+
+// ---- ARP
+
+/// An ARP packet for Ethernet and IPv4, the only kind that the crate parses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct ArpRepr {
+    /// 1 for a request, 2 for a reply, or another value, which the crate keeps as `Unknown`.
+    pub operation: u16,
+    pub source_hardware_addr: u64,
+    pub source_protocol_addr: u32,
+    pub target_hardware_addr: u64,
+    pub target_protocol_addr: u32,
+}
+
+impl Model for ArpRepr {
+    ghost Value = { specs.ArpRepr };
+    ghost ArpRepr = {
+        λ operation source_hardware_addr source_protocol_addr target_hardware_addr target_protocol_addr.
+          record { operation = operation; source_hardware_addr = source_hardware_addr;
+                   source_protocol_addr = source_protocol_addr; target_hardware_addr = target_hardware_addr;
+                   target_protocol_addr = target_protocol_addr }
+    };
+}
+
+impl ArpRepr {
+    pub fn parse(packet: &[u8]) -> Result<ArpRepr, Error>
+        ensures { result ≡ specs.parse_arp packet.now }
+    {
+        if packet.len() < 8 || packet.len() < 8 + 2 * packet[4] as usize + 2 * packet[5] as usize {
+            return Err(Error::Malformed);
+        }
+        if be16(packet, 0) != 1 || be16(packet, 2) != 2048 || packet[4] != 6 || packet[5] != 4 {
+            return Err(Error::Malformed);
+        }
+        Ok(ArpRepr {
+            operation: be16(packet, 6),
+            source_hardware_addr: be48(packet, 8),
+            source_protocol_addr: be32(packet, 14),
+            target_hardware_addr: be48(packet, 18),
+            target_protocol_addr: be32(packet, 24),
+        })
+    }
+
+    /// Writes the 28 bytes of the packet.
+    pub fn emit(&self, packet: &mut [u8]) -> Result<(), Error>
+        ensures {
+            (packet.new, result) ≡
+                cond (ltb 281474976710655 self.now.source_hardware_addr || ltb 281474976710655 self.now.target_hardware_addr)
+                  (specs.refuse packet.old) (specs.arp_into packet.old self.now)
+        }
+    {
+        if self.source_hardware_addr > 281474976710655 || self.target_hardware_addr > 281474976710655
+            || packet.len() < 28
+        {
+            return Err(Error::Exhausted);
+        }
+        put16(packet, 0, 1);
+        put16(packet, 2, 2048);
+        put8(packet, 4, 6);
+        put8(packet, 5, 4);
+        put16(packet, 6, self.operation);
+        put48(packet, 8, self.source_hardware_addr);
+        put32(packet, 14, self.source_protocol_addr);
+        put48(packet, 18, self.target_hardware_addr);
+        put32(packet, 24, self.target_protocol_addr);
+        Ok(())
+    }
+}
+
+// ---- IPv4
+
+/// The header of an IPv4 packet, as the crate keeps it. Options are skipped, and fragments are accepted as the crate
+/// accepts them with its default features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv4Repr {
+    pub src_addr: u32,
+    pub dst_addr: u32,
+    pub next_header: u8,
+    pub payload_len: usize,
+    pub hop_limit: u8,
+}
+
+impl Model for Ipv4Repr {
+    ghost Value = { specs.Ipv4Repr };
+    ghost Ipv4Repr = {
+        λ src_addr dst_addr next_header payload_len hop_limit.
+          record { src_addr = src_addr; dst_addr = dst_addr; next_header = next_header; payload_len = payload_len;
+                   hop_limit = hop_limit }
+    };
+}
+
+impl Ipv4Repr {
+    /// The header, and the offset of the payload, which has `payload_len` bytes. The header's checksum must hold.
+    pub fn parse(packet: &[u8]) -> Result<(Ipv4Repr, usize), Error>
+        ensures { result ≡ specs.parse_ipv4 packet.now }
+    {
+        let len = packet.len();
+        if len < 20 {
+            return Err(Error::Malformed);
+        }
+        let ihl = (packet[0] % 16) as usize * 4;
+        let total = be16(packet, 2) as usize;
+        if ihl > len || ihl > total || total > len || ihl < 20 || packet[0] / 16 != 4 {
+            return Err(Error::Malformed);
+        }
+        if data(&packet[..ihl]) != 65535 {
+            return Err(Error::Malformed);
+        }
+        let repr = Ipv4Repr {
+            src_addr: be32(packet, 12),
+            dst_addr: be32(packet, 16),
+            next_header: packet[9],
+            payload_len: total - ihl,
+            hop_limit: packet[8],
+        };
+        Ok((repr, ihl))
+    }
+
+    /// Writes a header of 20 bytes, with no options, "don't fragment" and its checksum.
+    pub fn emit(&self, packet: &mut [u8]) -> Result<(), Error>
+        ensures { (packet.new, result) ≡ specs.ipv4_into packet.old self.now }
+    {
+        if packet.len() < 20 || self.payload_len > 65515 {
+            return Err(Error::Exhausted);
+        }
+        put8(packet, 0, 69);
+        put8(packet, 1, 0);
+        put16(packet, 2, (20 + self.payload_len) as u16);
+        put16(packet, 4, 0);
+        put16(packet, 6, 16384);
+        put8(packet, 8, self.hop_limit);
+        put8(packet, 9, self.next_header);
+        put16(packet, 10, 0);
+        put32(packet, 12, self.src_addr);
+        put32(packet, 16, self.dst_addr);
+        let sum = data(&packet[..20]);
+        put16(packet, 10, 65535 - sum);
+        Ok(())
+    }
+}
+
+// ---- IPv6
+
+/// The fixed header of an IPv6 packet. Extension headers are payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv6Repr {
+    pub src_addr: u128,
+    pub dst_addr: u128,
+    pub next_header: u8,
+    pub payload_len: usize,
+    pub hop_limit: u8,
+}
+
+impl Model for Ipv6Repr {
+    ghost Value = { specs.Ipv6Repr };
+    ghost Ipv6Repr = {
+        λ src_addr dst_addr next_header payload_len hop_limit.
+          record { src_addr = src_addr; dst_addr = dst_addr; next_header = next_header; payload_len = payload_len;
+                   hop_limit = hop_limit }
+    };
+}
+
+impl Ipv6Repr {
+    /// The header, and the offset of the payload, 40.
+    pub fn parse(packet: &[u8]) -> Result<(Ipv6Repr, usize), Error>
+        ensures { result ≡ specs.parse_ipv6 packet.now }
+    {
+        if packet.len() < 40 || packet.len() < 40 + be16(packet, 4) as usize || packet[0] / 16 != 6 {
+            return Err(Error::Malformed);
+        }
+        let repr = Ipv6Repr {
+            src_addr: be128(packet, 8),
+            dst_addr: be128(packet, 24),
+            next_header: packet[6],
+            payload_len: be16(packet, 4) as usize,
+            hop_limit: packet[7],
+        };
+        Ok((repr, 40))
+    }
+
+    /// Writes the 40 bytes of the header, with traffic class and flow label 0.
+    pub fn emit(&self, packet: &mut [u8]) -> Result<(), Error>
+        ensures { (packet.new, result) ≡ specs.ipv6_into packet.old self.now }
+    {
+        if packet.len() < 40 || self.payload_len > 65535 {
+            return Err(Error::Exhausted);
+        }
+        put32(packet, 0, 1610612736);
+        put16(packet, 4, self.payload_len as u16);
+        put8(packet, 6, self.next_header);
+        put8(packet, 7, self.hop_limit);
+        put128(packet, 8, self.src_addr);
+        put128(packet, 24, self.dst_addr);
+        Ok(())
+    }
+}
+
+// ---- UDP
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct UdpRepr {
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+impl Model for UdpRepr {
+    ghost Value = { specs.UdpRepr };
+    ghost UdpRepr = { λ src_port dst_port. record { src_port = src_port; dst_port = dst_port } };
+}
+
+impl UdpRepr {
+    /// The header, and the offset of the payload, 8. The payload ends at the header's length. A checksum of 0 means
+    /// none.
+    pub fn parse(src: IpAddress, dst: IpAddress, packet: &[u8]) -> Result<(UdpRepr, usize), Error>
+        ensures { result ≡ specs.parse_udp src dst packet.now }
+    {
+        if packet.len() < 8 {
+            return Err(Error::Malformed);
+        }
+        let n = be16(packet, 4) as usize;
+        if packet.len() < n || n < 8 || be16(packet, 2) == 0 {
+            return Err(Error::Malformed);
+        }
+        if be16(packet, 6) != 0 {
+            let p = match pseudo_header(src, dst, 17, n as u32) {
+                Some(p) => p,
+                None => return Err(Error::Malformed),
+            };
+            if add1(add1(0, p), data(&packet[..n])) != 65535 {
+                return Err(Error::Malformed);
+            }
+        }
+        Ok((UdpRepr { src_port: be16(packet, 0), dst_port: be16(packet, 2) }, 8))
+    }
+
+    /// Writes the header in front of a payload of `payload_len` bytes, which is already at offset 8, and the checksum.
+    pub fn emit(&self, packet: &mut [u8], src: IpAddress, dst: IpAddress, payload_len: usize) -> Result<(), Error>
+        ensures { (packet.new, result) ≡ specs.udp_into packet.old self.now src dst payload_len }
+    {
+        if payload_len > 65527 || packet.len() < 8 + payload_len {
+            return Err(Error::Exhausted);
+        }
+        let p = match pseudo_header(src, dst, 17, (8 + payload_len) as u32) {
+            Some(p) => p,
+            None => return Err(Error::Exhausted),
+        };
+        put16(packet, 0, self.src_port);
+        put16(packet, 2, self.dst_port);
+        put16(packet, 4, (8 + payload_len) as u16);
+        put16(packet, 6, 0);
+        let sum = 65535 - add1(add1(0, p), data(&packet[..8 + payload_len]));
+        put16(packet, 6, if sum == 0 { 65535 } else { sum });
+        Ok(())
+    }
+}
+
+// ---- ICMPv4 echo
+
+/// An echo request or reply. Other messages of ICMPv4 aren't supported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Icmpv4Repr {
+    /// A request (type 8), or else a reply (type 0).
+    pub request: bool,
+    pub ident: u16,
+    pub seq_no: u16,
+}
+
+impl Model for Icmpv4Repr {
+    ghost Value = { specs.Icmpv4Repr };
+    ghost Icmpv4Repr = { λ request ident seq_no. record { request = request; ident = ident; seq_no = seq_no } };
+}
+
+impl Icmpv4Repr {
+    /// The message, and the offset of its data, 8. The checksum covers the whole packet.
+    pub fn parse(packet: &[u8]) -> Result<(Icmpv4Repr, usize), Error>
+        ensures { result ≡ specs.parse_icmpv4 packet.now }
+    {
+        if packet.len() < 8 || data(packet) != 65535 || packet[1] != 0 {
+            return Err(Error::Malformed);
+        }
+        let request = if packet[0] == 8 {
+            true
+        } else if packet[0] == 0 {
+            false
+        } else {
+            return Err(Error::Malformed);
+        };
+        Ok((Icmpv4Repr { request, ident: be16(packet, 4), seq_no: be16(packet, 6) }, 8))
+    }
+
+    /// Writes the header in front of the data, which is the rest of the packet, and the checksum over all of it.
+    pub fn emit(&self, packet: &mut [u8]) -> Result<(), Error>
+        ensures { (packet.new, result) ≡ specs.icmpv4_into packet.old self.now }
+    {
+        if packet.len() < 8 {
+            return Err(Error::Exhausted);
+        }
+        put8(packet, 0, if self.request { 8 } else { 0 });
+        put8(packet, 1, 0);
+        put16(packet, 2, 0);
+        put16(packet, 4, self.ident);
+        put16(packet, 6, self.seq_no);
+        let sum = data(packet);
+        put16(packet, 2, 65535 - sum);
+        Ok(())
+    }
+}
+
+// ---- TCP
+
+/// The control flag of a segment. `Psh` stands for a segment with PSH alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Control {
+    None,
+    Psh,
+    Syn,
+    Fin,
+    Rst,
+}
+
+/// The header of a TCP segment, with the options that the crate knows. Sequence numbers are the 32 bits on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct TcpRepr {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub control: Control,
+    pub seq_number: u32,
+    pub ack_number: Option<u32>,
+    pub window_len: u16,
+    pub window_scale: Option<u8>,
+    pub max_seg_size: Option<u16>,
+    pub sack_permitted: bool,
+    pub sack_ranges: [Option<(u32, u32)>; 3],
+    /// The timestamp option: TSval, then TSecr.
+    pub timestamp: Option<(u32, u32)>,
+}
+
+impl Model for TcpRepr {
+    ghost Value = { specs.TcpRepr };
+    ghost TcpRepr = {
+        λ src_port dst_port control seq_number ack_number window_len window_scale max_seg_size sack_permitted
+          sack_ranges timestamp.
+          record { src_port = src_port; dst_port = dst_port; control = control; seq_number = seq_number;
+                   ack_number = ack_number; window_len = window_len; window_scale = window_scale;
+                   max_seg_size = max_seg_size; sack_permitted = sack_permitted; sack_ranges = sack_ranges;
+                   timestamp = timestamp }
+    };
+}
+
+/// Block `j / 8` of a SACK option whose `n` bytes of data start at `a`, which are in the packet.
+fn block(m: &[u8], a: usize, n: usize, j: usize) -> Option<(u32, u32)>
+    requires { a + n ≤ length m.now }
+    requires { n % 8 ≡ 0 }
+    requires { j ≤ 16 }
+    requires { j % 8 ≡ 0 }
+    ensures { result ≡ specs.block m.now a n j }
+{
+    if j < n { Some((be32(m, a + j), be32(m, a + j + 4))) } else { None }
+}
+
+fn some_n(o: Option<(u32, u32)>) -> usize
+    ensures { result ≡ specs.some_n o }
+{
+    match o {
+        None => 0,
+        Some(_) => 1,
+    }
+}
+
+fn put_mss(m: &mut [u8], c: usize, o: Option<u16>) -> usize
+    requires { c + specs.is_some o 4 ≤ length m.old }
+    ensures { (m.new, result) ≡ specs.put_mss (m.old, c) o }
+    ensures size { length m.new ≡ length m.old }
+{
+    match o {
+        None => c,
+        Some(v) => {
+            put8(m, c, 2);
+            put8(m, c + 1, 4);
+            put16(m, c + 2, v);
+            c + 4
+        }
+    }
+}
+
+fn put_ws(m: &mut [u8], c: usize, o: Option<u8>) -> usize
+    requires { c + specs.is_some o 3 ≤ length m.old }
+    ensures { (m.new, result) ≡ specs.put_ws (m.old, c) o }
+    ensures size { length m.new ≡ length m.old }
+{
+    match o {
+        None => c,
+        Some(v) => {
+            put8(m, c, 3);
+            put8(m, c + 1, 3);
+            put8(m, c + 2, v);
+            c + 3
+        }
+    }
+}
+
+fn put_block(m: &mut [u8], c: usize, o: Option<(u32, u32)>) -> usize
+    requires { c + 8 * specs.some_n o ≤ length m.old }
+    ensures { (m.new, result) ≡ specs.put_block (m.old, c) o }
+    ensures size { length m.new ≡ length m.old }
+    ensures moved { result ≡ c + 8 * specs.some_n o }
+{
+    match o {
+        None => c,
+        Some((left, right)) => {
+            put32(m, c, left);
+            put32(m, c + 4, right);
+            c + 8
+        }
+    }
+}
+
+fn put_sack(m: &mut [u8], c: usize, r: &TcpRepr) -> usize
+    requires { c + cond r.now.sack_permitted 2 0 + cond (eqb (specs.blocks r.now) 0) 0 (8 * specs.blocks r.now + 2) ≤ length m.old }
+    ensures { (m.new, result) ≡ specs.put_sack (m.old, c) r.now }
+    ensures size { length m.new ≡ length m.old }
+{
+    let blocks = some_n(r.sack_ranges[0]) + some_n(r.sack_ranges[1]) + some_n(r.sack_ranges[2]);
+    if r.sack_permitted {
+        put8(m, c, 4);
+        put8(m, c + 1, 2);
+        c + 2
+    } else if blocks != 0 && r.ack_number.is_some() {
+        put8(m, c, 5);
+        put8(m, c + 1, (8 * blocks + 2) as u8);
+        let mut b = put_block(m, c + 2, r.sack_ranges[0]);
+        b = put_block(m, b, r.sack_ranges[1]);
+        let _ = put_block(m, b, r.sack_ranges[2]);
+        c + 8 * blocks + 2
+    } else {
+        c
+    }
+}
+
+fn put_ts(m: &mut [u8], c: usize, o: Option<(u32, u32)>) -> usize
+    requires { c + (elim o [ None ↦ 0 | Some _ ↦ 10 ]) ≤ length m.old }
+    ensures { (m.new, result) ≡ specs.put_ts (m.old, c) o }
+    ensures size { length m.new ≡ length m.old }
+{
+    match o {
+        None => c,
+        Some((tsval, tsecr)) => {
+            put8(m, c, 8);
+            put8(m, c + 1, 10);
+            put32(m, c + 2, tsval);
+            put32(m, c + 6, tsecr);
+            c + 10
+        }
+    }
+}
+
+/// What the options of a segment give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+struct Opts {
+    mss: Option<u16>,
+    ws: Option<u8>,
+    sackp: bool,
+    sack: [Option<(u32, u32)>; 3],
+    ts: Option<(u32, u32)>,
+}
+
+impl Model for Opts {
+    ghost Value = { specs.Opts };
+    ghost Opts = { λ mss ws sackp sack ts. record { mss = mss; ws = ws; sackp = sackp; sack = sack; ts = ts } };
+}
+
+/// One option of kind `k` and length `l`, whose data starts at `a`.
+fn apply(m: &[u8], k: u8, l: usize, a: usize, s: Opts) -> Result<Opts, Error>
+    requires { 2 ≤ l }
+    requires { a + (l - 2) ≤ length m.now }
+    ensures { result ≡ specs.apply k l m.now a s }
+{
+    let mut t = s;
+    if k == 2 {
+        if l != 4 {
+            return Err(Error::Malformed);
+        }
+        t.mss = Some(be16(m, a));
+    } else if k == 3 {
+        if l != 3 {
+            return Err(Error::Malformed);
+        }
+        t.ws = Some(if m[a] > 14 { 14 } else { m[a] });
+    } else if k == 4 {
+        if l != 2 {
+            return Err(Error::Malformed);
+        }
+        t.sackp = true;
+    } else if k == 5 {
+        if l < 10 || (l - 2) % 8 != 0 {
+            return Err(Error::Malformed);
+        }
+        t.sack = [block(m, a, l - 2, 0), block(m, a, l - 2, 8), block(m, a, l - 2, 16)];
+    } else if k == 8 && l == 10 {
+        t.ts = Some((be32(m, a), be32(m, a + 4)));
+    }
+    Ok(t)
+}
+
+/// The options of a header of `hl` bytes.
+fn options(m: &[u8], hl: usize) -> Result<Opts, Error>
+    requires { 20 ≤ hl }
+    requires { hl ≤ length m.now }
+    ensures { result ≡ specs.walk (hl - 20) m.now 20 hl specs.no_opts }
+{
+    let mut s = Opts { mss: None, ws: None, sackp: false, sack: [None, None, None], ts: None };
+    let mut i: usize = 20;
+    let mut fuel: usize = hl - 20;
+    'opts: while fuel > 0 {
+        fuel = fuel - 1;
+        if i >= hl || m[i] == 0 {
+            break 'opts;
+        }
+        if m[i] == 1 {
+            i = i + 1;
+        } else {
+            if i + 1 >= hl {
+                return Err(Error::Malformed);
+            }
+            let l = m[i + 1] as usize;
+            if l < 2 || hl - i < l {
+                return Err(Error::Malformed);
+            }
+            s = match apply(m, m[i], l, i + 2, s) {
+                Ok(t) => t,
+                Err(e) => return Err(e),
+            };
+            i = i + l;
+        }
+    }
+    Ok(s)
+}
+
+impl TcpRepr {
+    /// The header, and the offset of the payload, which is the rest of the packet. The checksum must hold.
+    pub fn parse(src: IpAddress, dst: IpAddress, packet: &[u8]) -> Result<(TcpRepr, usize), Error>
+        ensures { result ≡ specs.parse_tcp src dst packet.now }
+    {
+        let len = packet.len();
+        if len < 20 {
+            return Err(Error::Malformed);
+        }
+        let hl = (packet[12] / 16) as usize * 4;
+        if len < hl || hl < 20 || be16(packet, 0) == 0 || be16(packet, 2) == 0 {
+            return Err(Error::Malformed);
+        }
+        let p = match pseudo_header(src, dst, 6, (len % 65536) as u32) {
+            Some(p) => p,
+            None => return Err(Error::Malformed),
+        };
+        if add1(add1(0, p), data(packet)) != 65535 {
+            return Err(Error::Malformed);
+        }
+        let flags = packet[13];
+        let (fin, syn, rst, psh) = (flags % 2 == 1, flags / 2 % 2 == 1, flags / 4 % 2 == 1, flags / 8 % 2 == 1);
+        let control = if !syn && !fin && !rst {
+            if psh { Control::Psh } else { Control::None }
+        } else if syn && !fin && !rst {
+            Control::Syn
+        } else if !syn && fin && !rst {
+            Control::Fin
+        } else if !syn && !fin && rst {
+            Control::Rst
+        } else {
+            return Err(Error::Malformed);
+        };
+
+        let o = match options(packet, hl) {
+            Ok(o) => o,
+            Err(e) => return Err(e),
+        };
+        let repr = TcpRepr {
+            src_port: be16(packet, 0),
+            dst_port: be16(packet, 2),
+            control,
+            seq_number: be32(packet, 4),
+            ack_number: if flags / 16 % 2 == 1 { Some(be32(packet, 8)) } else { None },
+            window_len: be16(packet, 14),
+            window_scale: o.ws,
+            max_seg_size: o.mss,
+            sack_permitted: o.sackp,
+            sack_ranges: o.sack,
+            timestamp: o.ts,
+        };
+        Ok((repr, hl))
+    }
+
+    /// The length of the header that `emit` writes, with its options, padded to a multiple of 4.
+    pub fn header_len(&self) -> usize
+        ensures { result ≡ specs.tcp_header_len self.now }
+    {
+        let mut n: usize = 20;
+        if self.max_seg_size.is_some() {
+            n = n + 4;
+        }
+        if self.window_scale.is_some() {
+            n = n + 3;
+        }
+        if self.sack_permitted {
+            n = n + 2;
+        }
+        if self.timestamp.is_some() {
+            n = n + 10;
+        }
+        let blocks = some_n(self.sack_ranges[0]) + some_n(self.sack_ranges[1]) + some_n(self.sack_ranges[2]);
+        if blocks != 0 {
+            n = n + 8 * blocks + 2;
+        }
+        (n + 3) / 4 * 4
+    }
+
+    /// Writes the header and its options into a packet whose payload is already at `header_len()`, and the checksum
+    /// over all of the packet. A header of more than 60 bytes is refused.
+    pub fn emit(&self, packet: &mut [u8], src: IpAddress, dst: IpAddress) -> Result<(), Error>
+        ensures { (packet.new, result) ≡ specs.tcp_into packet.old self.now src dst }
+    {
+        let hl = self.header_len();
+        if hl > 60 || packet.len() < hl {
+            return Err(Error::Exhausted);
+        }
+        let p = match pseudo_header(src, dst, 6, (packet.len() % 65536) as u32) {
+            Some(p) => p,
+            None => return Err(Error::Exhausted),
+        };
+        put16(packet, 0, self.src_port);
+        put16(packet, 2, self.dst_port);
+        put32(packet, 4, self.seq_number);
+        put32(packet, 8, match self.ack_number { None => 0, Some(a) => a });
+        put16(packet, 14, self.window_len);
+        let bits: u16 = match self.control {
+            Control::None => 0,
+            Control::Psh => 8,
+            Control::Syn => 2,
+            Control::Fin => 1,
+            Control::Rst => 4,
+        };
+        let ack_bit: u16 = match self.ack_number { None => 0, Some(_) => 16 };
+        put16(packet, 12, (hl / 4) as u16 * 4096 + bits + ack_bit);
+
+        let mut c = put_mss(packet, 20, self.max_seg_size);
+        c = put_ws(packet, c, self.window_scale);
+        c = put_sack(packet, c, self);
+        c = put_ts(packet, c, self.timestamp);
+        let mut z = c;
+        while z < hl {
+            packet[z] = 0;
+            z = z + 1;
+        }
+        put16(packet, 18, 0);
+        put16(packet, 16, 0);
+        let sum = add1(add1(0, p), data(packet));
+        put16(packet, 16, 65535 - sum);
+        Ok(())
+    }
+}

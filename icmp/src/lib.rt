@@ -1,0 +1,290 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! smoltcp's ICMP socket, for echo requests and replies over IPv4: whole ICMP messages in a ring of packets each way.
+//! Each function's contract is the definition of the same name in `icmp/specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use smoltcp::{IpAddress, Icmpv4Repr};
+use packet::{Header, PacketBuffer};
+use udp::{IpListenEndpoint, BindError, SendError, RecvError};
+
+/// What an ICMP socket is bound to: the identifier of its echo messages, or a UDP or TCP port whose ICMP errors it
+/// takes. This port parses no ICMP errors, so the last two take nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Endpoint {
+    Unspecified,
+    Ident(u16),
+    Tcp(IpListenEndpoint),
+    Udp(IpListenEndpoint),
+}
+
+#[total]
+pub fn is_specified(e: Endpoint) -> bool
+    ensures { result ≡ specs.is_specified e }
+{
+    match e {
+        Endpoint::Unspecified => false,
+        Endpoint::Ident(_) => true,
+        Endpoint::Tcp(l) => l.port != 0,
+        Endpoint::Udp(l) => l.port != 0,
+    }
+}
+
+/// An echo request or reply, read without its checksum, as the crate reads what a socket sends.
+#[total]
+pub fn parse_echo(bytes: &[u8]) -> Option<Icmpv4Repr>
+    ensures { result ≡ specs.parse_echo bytes.now }
+{
+    if bytes.len() < 8 || bytes[1] != 0 {
+        return None;
+    }
+    let ident = 256 * bytes[4] as u16 + bytes[5] as u16;
+    let seq_no = 256 * bytes[6] as u16 + bytes[7] as u16;
+    if bytes[0] == 8 {
+        Some(Icmpv4Repr { request: true, ident, seq_no })
+    } else if bytes[0] == 0 {
+        Some(Icmpv4Repr { request: false, ident, seq_no })
+    } else {
+        None
+    }
+}
+
+/// The message with this header and data, its checksum filled in.
+#[total]
+pub fn message(repr: &Icmpv4Repr, data: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.message repr.now data.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < 8 {
+        m.push(0);
+        k = k + 1;
+    }
+    let mut j: usize = 0;
+    while j < data.len() {
+        m.push(data[j]);
+        j = j + 1;
+    }
+    let _ok = repr.emit(&mut m);
+    m
+}
+
+/// An ICMP socket, as `smoltcp::socket::icmp::Socket`.
+#[derive(Debug, Drop)]
+pub struct Socket {
+    rx: PacketBuffer,
+    tx: PacketBuffer,
+    endpoint: Endpoint,
+    hop_limit: Option<u8>,
+}
+
+impl Model for Socket {
+    ghost Value = { specs.Sock };
+    ghost Socket = { λ rx tx endpoint hop_limit. record { rx = rx; tx = tx; endpoint = endpoint; hop_limit = hop_limit } };
+}
+
+impl Socket {
+    #[total]
+    pub fn new(rx: PacketBuffer, tx: PacketBuffer) -> Socket
+        ensures { result ≡ specs.new rx tx }
+    {
+        Socket { rx, tx, endpoint: Endpoint::Unspecified, hop_limit: None }
+    }
+
+    #[total]
+    pub fn hop_limit(&self) -> Option<u8>
+        ensures { result ≡ self.now.hop_limit }
+    {
+        self.hop_limit
+    }
+
+    /// Sets the hop limit, but not to 0: then it gives `false` and changes nothing.
+    #[total]
+    pub fn set_hop_limit(&mut self, hop_limit: Option<u8>) -> bool
+        ensures { (self.new, result) ≡ specs.set_hop_limit self.old hop_limit }
+    {
+        match hop_limit {
+            Some(0) => false,
+            _ => {
+                self.hop_limit = hop_limit;
+                true
+            }
+        }
+    }
+
+    #[total]
+    pub fn hop(&self) -> u8
+        ensures { result ≡ specs.hop self.now }
+    {
+        match self.hop_limit {
+            Some(h) => h,
+            None => 64,
+        }
+    }
+
+    #[total]
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ specs.is_open self.now }
+    {
+        match self.endpoint {
+            Endpoint::Unspecified => false,
+            _ => true,
+        }
+    }
+
+    #[total]
+    pub fn bind(&mut self, endpoint: Endpoint) -> Result<(), BindError>
+        ensures { (self.new, result) ≡ specs.bind self.old endpoint }
+    {
+        if !is_specified(endpoint) {
+            return Err(BindError::Unaddressable);
+        }
+        if self.is_open() {
+            return Err(BindError::InvalidState);
+        }
+        self.endpoint = endpoint;
+        Ok(())
+    }
+
+    #[total]
+    pub fn can_send(&self) -> bool
+        ensures { result ≡ not (eqb self.now.tx.used (length self.now.tx.slots)) }
+    {
+        !self.tx.is_full()
+    }
+
+    #[total]
+    pub fn can_recv(&self) -> bool
+        ensures { result ≡ not (eqb self.now.rx.used 0) }
+    {
+        !self.rx.is_empty()
+    }
+
+    #[total]
+    pub fn packet_recv_capacity(&self) -> usize
+        ensures { result ≡ length self.now.rx.slots }
+    {
+        self.rx.packet_capacity()
+    }
+
+    #[total]
+    pub fn packet_send_capacity(&self) -> usize
+        ensures { result ≡ length self.now.tx.slots }
+    {
+        self.tx.packet_capacity()
+    }
+
+    #[total]
+    pub fn payload_recv_capacity(&self) -> usize
+        ensures { result ≡ length self.now.rx.payload.storage }
+    {
+        self.rx.payload_capacity()
+    }
+
+    #[total]
+    pub fn payload_send_capacity(&self) -> usize
+        ensures { result ≡ length self.now.tx.payload.storage }
+    {
+        self.tx.payload_capacity()
+    }
+
+    #[total]
+    pub fn send_queue(&self) -> usize
+        ensures { result ≡ self.now.tx.payload.length }
+    {
+        self.tx.payload_bytes_count()
+    }
+
+    #[total]
+    pub fn recv_queue(&self) -> usize
+        ensures { result ≡ self.now.rx.payload.length }
+    {
+        self.rx.payload_bytes_count()
+    }
+
+    /// Queues the bytes of an ICMP message to this address.
+    #[total]
+    pub fn send_slice(&mut self, data: &[u8], addr: IpAddress) -> Result<(), SendError>
+        ensures { (self.new, result) ≡ specs.send_slice self.old data.now addr }
+    {
+        if udp::is_unspecified(addr) {
+            return Err(SendError::Unaddressable);
+        }
+        if self.tx.enqueue(data, Header { addr, port: 0, local: None }) {
+            Ok(())
+        } else {
+            Err(SendError::BufferFull)
+        }
+    }
+
+    /// Takes the first message, and copies it to the front of `data`. If `data` is too short, the message is gone all
+    /// the same, and the answer is `Truncated`.
+    #[total]
+    pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<(usize, IpAddress), RecvError>
+        ensures { (self.new, data.new, result) ≡ specs.recv_slice self.old data.old }
+    {
+        match self.rx.dequeue() {
+            None => Err(RecvError::Exhausted),
+            Some((h, bytes)) => {
+                if data.len() < bytes.len() {
+                    return Err(RecvError::Truncated);
+                }
+                let mut k: usize = 0;
+                while k < bytes.len() {
+                    data[k] = bytes[k];
+                    k = k + 1;
+                }
+                Ok((bytes.len(), h.addr))
+            }
+        }
+    }
+
+    /// Whether an ICMPv4 message to this socket's host is for this socket.
+    #[total]
+    pub fn accepts_v4(&self, repr: &Icmpv4Repr) -> bool
+        ensures { result ≡ specs.accepts_v4 self.now repr.now }
+    {
+        match self.endpoint {
+            Endpoint::Ident(id) => repr.ident == id,
+            _ => false,
+        }
+    }
+
+    /// Takes a message that `accepts_v4` said is for this socket, or drops it if there is no room.
+    #[total]
+    pub fn process_v4(&mut self, src: u32, repr: &Icmpv4Repr, data: &[u8])
+        ensures { self.new ≡ specs.process_v4 self.old src repr.now data.now }
+    {
+        let m = message(repr, data);
+        let _queued = self.rx.enqueue(&m, Header { addr: IpAddress::Ipv4(src), port: 0, local: None });
+    }
+
+    /// The next message to send, after the padding in front of it; it stays queued until `sent`.
+    #[total]
+    pub fn peek_send(&mut self) -> Option<(IpAddress, Vec<u8>)>
+        ensures { (self.new, result) ≡ specs.peek_send self.old }
+    {
+        match self.tx.peek() {
+            None => None,
+            Some((h, bytes)) => Some((h.addr, bytes)),
+        }
+    }
+
+    /// Takes the message that `peek_send` gave out of the queue.
+    #[total]
+    pub fn sent(&mut self)
+        ensures { self.new ≡ specs.sent self.old }
+    {
+        let _gone = self.tx.dequeue();
+    }
+
+    #[total]
+    pub fn wants_to_send(&self) -> bool
+        ensures { result ≡ not (eqb self.now.tx.used 0) }
+    {
+        !self.tx.is_empty()
+    }
+}

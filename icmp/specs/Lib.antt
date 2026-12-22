@@ -1,0 +1,100 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- smoltcp 0.14.0's ICMP socket, for echo over IPv4, as definitions that follow the crate's code.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, Ok, Err, Result, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ, ⊤,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, set, replicate
+from Rattle.smoltcp.types use IpAddress, Ipv4, Ipv6
+from Rattle.smoltcp.specs use Icmpv4Repr, be16, icmpv4_into
+from Rattle.icmp.types use Endpoint, Unspecified, Ident, Tcp, Udp
+from Rattle.udp.types use BindError, InvalidState, Unaddressable, SendError, BufferFull, RecvError, Exhausted, Truncated
+from Rattle.udp.types use Unaddressable as SendUnaddressable
+from Rattle.udp.specs use Listen, is_unspecified, hop_or
+from Rattle.packet.specs use Header, Packets, enqueue, dequeue, peek
+pub from Rattle.storage.specs use copy
+
+pub record Sock : Type 0 where
+  pub rx : Packets
+  pub tx : Packets
+  pub endpoint : Endpoint
+  pub hop_limit : Option ℕ
+
+abbrev pub is_specified : Endpoint → Bool
+is_specified Unspecified = false
+is_specified (Ident _) = true
+is_specified (Tcp l) = not (eqb l.port 0)
+is_specified (Udp l) = not (eqb l.port 0)
+
+abbrev pub echo : List ℕ → Bool → Icmpv4Repr
+echo m req = record { request = req; ident = be16 m 4; seq_no = be16 m 6 }
+
+abbrev pub parse_echo : List ℕ → Option Icmpv4Repr
+parse_echo m =
+  cond (ltb (length m) 8 || not (eqb (get_or m 1 0) 0)) None
+    (cond (eqb (get_or m 0 0) 8) (Some (echo m true)) (cond (eqb (get_or m 0 0) 0) (Some (echo m false)) None))
+
+abbrev pub message : Icmpv4Repr → List ℕ → List ℕ
+message e d = (icmpv4_into (replicate 8 0 ++ d) e).0
+
+abbrev pub new : Packets → Packets → Sock
+new rx tx = record { rx = rx; tx = tx; endpoint = Unspecified; hop_limit = None }
+
+abbrev pub set_hop_limit : Sock → Option ℕ → Sock × Bool
+set_hop_limit s (Some zero) = (s, false)
+set_hop_limit s h = (record s { hop_limit = h }, true)
+
+abbrev pub hop : Sock → ℕ
+hop s = hop_or s.hop_limit
+
+abbrev pub is_open_at : Endpoint → Bool
+is_open_at Unspecified = false
+is_open_at _ = true
+
+abbrev pub is_open : Sock → Bool
+is_open s = is_open_at s.endpoint
+
+abbrev pub bind : Sock → Endpoint → Sock × Result ⊤ BindError
+bind s e =
+  cond (not (is_specified e)) (s, Err Unaddressable)
+    (cond (is_open s) (s, Err InvalidState) (record s { endpoint = e }, Ok tt))
+
+abbrev pub to : IpAddress → Header
+to a = record { addr = a; port = 0; local = None }
+
+abbrev pub send_slice : Sock → List ℕ → IpAddress → Sock × Result ⊤ SendError
+send_slice s d a =
+  cond (is_unspecified a) (s, Err SendUnaddressable)
+    (cond (enqueue s.tx d (to a)).1 (record s { tx = (enqueue s.tx d (to a)).0 }, Ok tt)
+       (record s { tx = (enqueue s.tx d (to a)).0 }, Err BufferFull))
+
+abbrev pub copied : List ℕ → Option (Header × List ℕ) → List ℕ × Result (ℕ × IpAddress) RecvError
+copied d None = (d, Err Exhausted)
+copied d (Some p) =
+  cond (ltb (length d) (length p.1)) (d, Err Truncated) (copy d 0 p.1 0 (length p.1), Ok (length p.1, p.0.addr))
+
+abbrev pub recv_slice : Sock → List ℕ → Sock × List ℕ × Result (ℕ × IpAddress) RecvError
+recv_slice s d = (record s { rx = (dequeue s.rx).0 }, (copied d (dequeue s.rx).1).0, (copied d (dequeue s.rx).1).1)
+
+abbrev pub accepts_at : Endpoint → Icmpv4Repr → Bool
+accepts_at (Ident id) r = eqb r.ident id
+accepts_at _ _ = false
+
+abbrev pub accepts_v4 : Sock → Icmpv4Repr → Bool
+accepts_v4 s r = accepts_at s.endpoint r
+
+abbrev pub process_v4 : Sock → ℕ → Icmpv4Repr → List ℕ → Sock
+process_v4 s src r d = record s { rx = (enqueue s.rx (message r d) (to (Ipv4 src))).0 }
+
+abbrev pub sendable : Option (Header × List ℕ) → Option (IpAddress × List ℕ)
+sendable None = None
+sendable (Some p) = Some (p.0.addr, p.1)
+
+abbrev pub peek_send : Sock → Sock × Option (IpAddress × List ℕ)
+peek_send s = (record s { tx = (peek s.tx).0 }, sendable (peek s.tx).1)
+
+abbrev pub sent : Sock → Sock
+sent s = record s { tx = (dequeue s.tx).0 }

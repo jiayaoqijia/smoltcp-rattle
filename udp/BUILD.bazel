@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "udp",
+    visibility = ["//visibility:public"],
+    deps = ["//smoltcp", "//storage", "//packet", "@rattle//library/std"],
+)

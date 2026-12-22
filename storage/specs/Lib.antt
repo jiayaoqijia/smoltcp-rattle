@@ -1,0 +1,257 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The storage of smoltcp 0.14.0 that the TCP socket uses: the ring buffer of bytes, and the assembler, which keeps
+-- the ranges of data that came out of order.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, set
+
+-- ---- Copying bytes
+
+-- `n` bytes of `d` from `s`, written into `m` from `a`.
+abbrev pub copy : List ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ
+copy m a d s zero = m
+copy m a d s (suc n) = set (copy m a d s n) (a + n) (get_or d (s + n) 0)
+
+-- `n` bytes of `m` from `a`.
+abbrev pub read : List ℕ → ℕ → ℕ → List ℕ
+read m a zero = []
+read m a (suc n) = read m a n ++ (get_or m (a + n) 0 ∷ [])
+
+-- ---- The ring buffer
+
+pub record Ring : Type 0 where
+  pub storage : List ℕ
+  pub read_at : ℕ
+  pub length : ℕ
+
+abbrev pub capacity : Ring → ℕ
+capacity r = length r.storage
+
+abbrev pub index : Ring → ℕ → ℕ
+index r i = cond (eqb (capacity r) 0) 0 ((r.read_at + i) % capacity r)
+
+abbrev pub window : Ring → ℕ
+window r = capacity r - r.length
+
+abbrev pub contiguous_window : Ring → ℕ
+contiguous_window r = min (window r) (capacity r - index r r.length)
+
+abbrev pub empty : List ℕ → Ring
+empty m = record { storage = m; read_at = 0; length = 0 }
+
+-- The bytes that are in the buffer, in order.
+abbrev pub contents : Ring → List ℕ
+contents r = read (r.storage ++ r.storage) r.read_at r.length
+
+-- enqueue_many_with: an empty buffer starts again at 0.
+abbrev pub restarted : Ring → Ring
+restarted r = cond (eqb r.length 0) (record { storage = r.storage; read_at = 0; length = 0 }) r
+
+abbrev pub enqueue_size : Ring → List ℕ → ℕ → ℕ
+enqueue_size r d s = min (contiguous_window (restarted r)) (length d - s)
+
+-- One contiguous part of enqueue_slice, of the bytes of `d` from `s`.
+abbrev pub enqueue_part : Ring → List ℕ → ℕ → Ring
+enqueue_part r d s =
+  record { storage = copy (restarted r).storage (index (restarted r) (restarted r).length) d s (enqueue_size r d s);
+           read_at = (restarted r).read_at; length = (restarted r).length + enqueue_size r d s }
+
+-- enqueue_slice, in two parts, for the bytes before and after the end of the storage.
+abbrev pub enqueue_slice : Ring → List ℕ → Ring × ℕ
+enqueue_slice r d =
+  (enqueue_part (enqueue_part r d 0) d (enqueue_size r d 0),
+   enqueue_size r d 0 + enqueue_size (enqueue_part r d 0) d (enqueue_size r d 0))
+
+abbrev pub dequeue_size : Ring → List ℕ → ℕ → ℕ
+dequeue_size r d s = min (min r.length (capacity r - r.read_at)) (length d - s)
+
+abbrev pub dequeue_ring : Ring → List ℕ → ℕ → Ring
+dequeue_ring r d s =
+  record { storage = r.storage;
+           read_at = cond (eqb (capacity r) 0) 0 ((r.read_at + dequeue_size r d s) % capacity r);
+           length = r.length - dequeue_size r d s }
+
+abbrev pub dequeue_into : Ring → List ℕ → ℕ → List ℕ
+dequeue_into r d s = copy d s r.storage r.read_at (dequeue_size r d s)
+
+-- dequeue_slice: the buffer, the bytes of `d` afterwards, and how many were taken.
+abbrev pub dequeue_slice : Ring → List ℕ → Ring × List ℕ × ℕ
+dequeue_slice r d =
+  (dequeue_ring (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0),
+   dequeue_into (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0),
+   dequeue_size r d 0 + dequeue_size (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0))
+
+-- get_unallocated: where the free bytes from `off` start, and how many of `n` fit there without wrapping.
+abbrev pub free_size : Ring → ℕ → ℕ → ℕ
+free_size r off n = cond (ltb (window r) off) 0 (min (min n (window r - off)) (capacity r - index r (r.length + off)))
+
+abbrev pub write_part : Ring → ℕ → List ℕ → ℕ → Ring
+write_part r off d s =
+  record { storage = cond (ltb (window r) off) r.storage
+                       (copy r.storage (index r (r.length + off)) d s (free_size r off (length d - s)));
+           read_at = r.read_at; length = r.length }
+
+-- write_unallocated, in two parts.
+abbrev pub write_unallocated : Ring → ℕ → List ℕ → Ring × ℕ
+write_unallocated r off d =
+  (write_part (write_part r off d 0) (off + free_size r off (length d)) d (free_size r off (length d)),
+   free_size r off (length d)
+     + free_size (write_part r off d 0) (off + free_size r off (length d)) (length d - free_size r off (length d)))
+
+-- enqueue_unallocated. The crate requires `count` to fit, and the port takes what fits.
+abbrev pub enqueue_unallocated : Ring → ℕ → Ring
+enqueue_unallocated r count = record { storage = r.storage; read_at = r.read_at; length = r.length + min count (window r) }
+
+-- get_allocated: how many of `n` bytes from `off` are there without wrapping.
+abbrev pub used_size : Ring → ℕ → ℕ → ℕ
+used_size r off n = cond (ltb r.length off) 0 (min (min n (r.length - off)) (capacity r - index r off))
+
+abbrev pub allocated : Ring → ℕ → ℕ → List ℕ
+allocated r off n = read r.storage (index r off) (used_size r off n)
+
+abbrev pub read_part : Ring → ℕ → List ℕ → ℕ → List ℕ
+read_part r off d s = copy d s r.storage (index r off) (used_size r off (length d - s))
+
+-- read_allocated, in two parts.
+abbrev pub read_allocated : Ring → ℕ → List ℕ → List ℕ × ℕ
+read_allocated r off d =
+  (read_part r (off + used_size r off (length d)) (read_part r off d 0) (used_size r off (length d)),
+   used_size r off (length d) + used_size r (off + used_size r off (length d)) (length d - used_size r off (length d)))
+
+-- dequeue_allocated. The crate requires `count` to be there, and the port takes what is.
+abbrev pub dequeue_allocated : Ring → ℕ → Ring
+dequeue_allocated r count =
+  record { storage = r.storage; read_at = index r (min count r.length); length = r.length - min count r.length }
+
+-- ---- The assembler, with the crate's 4 contigs: each is a hole, then data
+
+pub record Contig : Type 0 where
+  pub hole_size : ℕ
+  pub data_size : ℕ
+
+abbrev pub nil : Contig
+nil = record { hole_size = 0; data_size = 0 }
+
+abbrev pub contig : ℕ → ℕ → Contig
+contig h d = record { hole_size = h; data_size = d }
+
+abbrev pub at : List Contig → ℕ → Contig
+at cs i = get_or cs i nil
+
+abbrev pub fresh : List Contig
+fresh = nil ∷ nil ∷ nil ∷ nil ∷ []
+
+-- Addition that stops at the largest usize.
+abbrev pub most : ℕ
+most = 18446744073709551615
+
+abbrev pub sat : ℕ → ℕ → ℕ
+sat a b = cond (ltb (most - b) a) most (a + b)
+
+abbrev pub total : Contig → ℕ
+total c = sat c.hole_size c.data_size
+
+abbrev pub has_data : Contig → Bool
+has_data c = not (eqb c.data_size 0)
+
+-- The first contig from `i` that is empty or reaches `off`, and what is left of `off` there.
+abbrev pub find : List Contig → ℕ → ℕ → ℕ → ℕ × ℕ
+find cs off i zero = (i, off)
+find cs off i (suc f) =
+  cond (eqb i 4 || not (has_data (at cs i)) || leb off (total (at cs i))) (i, off)
+    (find cs (off - total (at cs i)) (i + 1) f)
+
+-- add_contig_at: the contigs from `i` move one place back, from the last.
+abbrev pub back : List Contig → ℕ → ℕ → List Contig
+back cs i zero = cs
+back cs i (suc k) = cond (leb (suc k) i) cs (back (set cs (suc k) (at cs k)) i k)
+
+-- The data that reaches the next contigs takes them in.
+abbrev pub take_in : List Contig → ℕ → ℕ → ℕ → ℕ → List Contig × ℕ
+take_in cs i j e zero = (cs, j)
+take_in cs i j e (suc f) =
+  cond (ltb j 4 && has_data (at cs j) && leb (sat (total (at cs i)) (at cs j).hole_size) e)
+    (take_in (set cs i (contig (at cs i).hole_size (sat (at cs i).data_size (total (at cs j))))) i (j + 1) e f)
+    (cs, j)
+
+-- The contigs after the ones taken in move forward by `shift`.
+abbrev pub forward : List Contig → ℕ → ℕ → ℕ → List Contig
+forward cs x shift zero = cs
+forward cs x shift (suc f) =
+  cond (leb 4 x || not (has_data (at cs x))) cs
+    (forward (set cs x (cond (ltb (x + shift) 4) (at cs (x + shift)) nil)) (x + 1) shift f)
+
+abbrev pub moved : List Contig → ℕ → ℕ → List Contig
+moved cs i j = cond (eqb (j - i - 1) 0) cs (forward cs (i + 1) (j - i - 1) (4 - (i + 1)))
+
+-- The data of contig `i` reaches the end of the new data, and the next hole is shorter by as much.
+abbrev pub extended : List Contig → ℕ → ℕ → List Contig
+extended cs i e =
+  cond (ltb (total (at cs i)) e)
+    (cond (ltb (i + 1) 4 && has_data (at cs (i + 1)))
+       (set (set cs i (contig (at cs i).hole_size (sat (at cs i).data_size (e - total (at cs i))))) (i + 1)
+          (contig ((at cs (i + 1)).hole_size - (e - total (at cs i))) (at cs (i + 1)).data_size))
+       (set cs i (contig (at cs i).hole_size (sat (at cs i).data_size (e - total (at cs i))))))
+    cs
+
+abbrev pub merged : List Contig → ℕ → ℕ → List Contig
+merged cs i e =
+  extended (moved (take_in cs i (i + 1) e (4 - (i + 1))).0 i (take_in cs i (i + 1) e (4 - (i + 1))).1) i e
+
+-- The new data starts in the hole of contig `i`, at `off` from the end of the contig before.
+abbrev pub place : List Contig → ℕ → ℕ → ℕ → List Contig × Bool
+place cs i off size =
+  cond (ltb off (at cs i).hole_size)
+    (cond (ltb (sat off size) (at cs i).hole_size)
+       (cond (has_data (at cs 3)) (cs, false)
+          (set (set (back cs i 3) i (contig off size)) (i + 1)
+             (contig ((at cs i).hole_size - sat off size) (at cs i).data_size), true))
+       (merged (set cs i (contig off (total (at cs i) - off))) i (sat off size), true))
+    (merged cs i (sat off size), true)
+
+-- add: the contigs afterwards, and false for too many holes.
+abbrev pub add_at : List Contig → ℕ × ℕ → ℕ → List Contig × Bool
+add_at cs found size =
+  cond (eqb found.0 4) (cs, false)
+    (cond (not (has_data (at cs found.0))) (set cs found.0 (contig found.1 size), true)
+       (place cs found.0 found.1 size))
+
+abbrev pub add : List Contig → ℕ → ℕ → List Contig × Bool
+add cs off size = cond (eqb size 0) (cs, true) (add_at cs (find cs off 0 4) size)
+
+-- remove_contig_at: the contigs from `i` move forward by one, up to the first without data.
+abbrev pub forward_one : List Contig → ℕ → ℕ → List Contig
+forward_one cs i zero = set cs 3 nil
+forward_one cs i (suc f) = cond (not (has_data (at cs i))) cs (forward_one (set cs i (at cs (i + 1))) (i + 1) f)
+
+abbrev pub front_size : List Contig → ℕ
+front_size cs = cond (not (eqb (at cs 0).hole_size 0) || not (has_data (at cs 0))) 0 (at cs 0).data_size
+
+abbrev pub remove_front : List Contig → List Contig × ℕ
+remove_front cs = cond (eqb (front_size cs) 0) (cs, 0) (forward_one cs 0 3, front_size cs)
+
+-- add_then_remove_front: None for too many holes.
+abbrev pub add_then_remove_front : List Contig → ℕ → ℕ → List Contig × Option ℕ
+add_then_remove_front cs off size =
+  cond (eqb off 0 && ltb size (at cs 0).hole_size)
+    (set cs 0 (contig ((at cs 0).hole_size - size) (at cs 0).data_size), Some size)
+    (cond (add cs off size).1 ((remove_front (add cs off size).0).0, Some (remove_front (add cs off size).0).1)
+       ((add cs off size).0, None))
+
+-- iter_data: the range of data of contig `n`, from the sum of the contigs before it.
+abbrev pub before : List Contig → ℕ → ℕ
+before cs zero = 0
+before cs (suc n) = sat (before cs n) (total (at cs n))
+
+abbrev pub data_range : List Contig → ℕ → Option (ℕ × ℕ)
+data_range cs n =
+  cond (ltb (sat (before cs n) (at cs n).hole_size) (sat (sat (before cs n) (at cs n).hole_size) (at cs n).data_size))
+    (Some (sat (before cs n) (at cs n).hole_size, sat (sat (before cs n) (at cs n).hole_size) (at cs n).data_size))
+    None

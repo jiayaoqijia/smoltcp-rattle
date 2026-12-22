@@ -1,0 +1,564 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The storage of smoltcp's TCP socket: a ring buffer of bytes over storage that the caller gives, and the assembler,
+//! which keeps the ranges of data that came out of order. Each function's contract is the definition of the same name
+//! in `storage/specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+// ---- The ring buffer
+
+/// A ring buffer of bytes, as `smoltcp::storage::RingBuffer<u8>` over a `Vec`.
+#[derive(Debug, Drop)]
+pub struct RingBuffer {
+    storage: Vec<u8>,
+    read_at: usize,
+    used: usize,
+    ghost fits: { read_at ≤ length storage × used ≤ length storage × 2 * length storage < 18446744073709551616 },
+}
+
+impl Model for RingBuffer {
+    ghost Value = { specs.Ring };
+    ghost RingBuffer = { λ storage read_at used. record { storage = storage; read_at = read_at; length = used } };
+}
+
+impl RingBuffer {
+    /// An empty buffer over the storage.
+    #[total]
+    pub fn new(storage: Vec<u8>) -> RingBuffer
+        ensures { result ≡ specs.empty storage }
+    {
+        RingBuffer { storage, read_at: 0, used: 0 }
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ specs.empty self.old.storage }
+    {
+        self.read_at = 0;
+        self.used = 0;
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ specs.capacity self.now }
+    {
+        self.storage.len()
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.length }
+        ensures fits { result ≤ length self.now.storage × 2 * length self.now.storage < 18446744073709551616 }
+    {
+        self.used
+    }
+
+    #[total]
+    pub fn window(&self) -> usize
+        ensures { result ≡ specs.window self.now }
+    {
+        self.storage.len() - self.used
+    }
+
+    #[total]
+    pub fn contiguous_window(&self) -> usize
+        ensures { result ≡ specs.contiguous_window self.now }
+        ensures fits { result ≤ specs.window self.now × result ≤ length self.now.storage - specs.index self.now self.now.length }
+    {
+        let w = self.storage.len() - self.used;
+        let e = self.storage.len() - self.get_idx(self.used);
+        if w < e { w } else { e }
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb self.now.length 0 }
+    {
+        self.used == 0
+    }
+
+    #[total]
+    pub fn is_full(&self) -> bool
+        ensures { result ≡ eqb (specs.window self.now) 0 }
+    {
+        self.storage.len() - self.used == 0
+    }
+
+    #[total]
+    fn get_idx(&self, idx: usize) -> usize
+        requires { idx ≤ length self.now.storage }
+        ensures { result ≡ specs.index self.now idx }
+        ensures below { result ≤ length self.now.storage }
+        ensures inside { 0 < length self.now.storage → result < length self.now.storage }
+    {
+        let len = self.storage.len();
+        if len > 0 { (self.read_at + idx) % len } else { 0 }
+    }
+
+    #[total]
+    fn enqueue_part(&mut self, data: &[u8], s: usize) -> usize
+        requires { s ≤ length data.now }
+        ensures { self.new ≡ specs.enqueue_part self.old data.now s }
+        ensures size { result ≡ specs.enqueue_size self.old data.now s }
+        ensures small { result ≤ length data.now - s }
+    {
+        if self.used == 0 {
+            self.read_at = 0;
+        }
+        let write_at = self.get_idx(self.used);
+        let max_size = self.contiguous_window();
+        let left = data.len() - s;
+        let size = if max_size < left { max_size } else { left };
+        let mut k: usize = 0;
+        while k < size {
+            self.storage[write_at + k] = data[s + k];
+            k = k + 1;
+        }
+        self.used = self.used + size;
+        size
+    }
+
+    /// Copies as much of `data` as fits to the end of the buffer, and gives how much that was.
+    #[total]
+    pub fn enqueue_slice(&mut self, data: &[u8]) -> usize
+        ensures { (self.new, result) ≡ specs.enqueue_slice self.old data.now }
+    {
+        let first = self.enqueue_part(data, 0);
+        let second = self.enqueue_part(data, first);
+        first + second
+    }
+
+    #[total]
+    fn dequeue_part(&mut self, data: &mut [u8], s: usize) -> usize
+        requires { s ≤ length data.old }
+        ensures { self.new ≡ specs.dequeue_ring self.old data.old s }
+        ensures into { data.new ≡ specs.dequeue_into self.old data.old s }
+        ensures size { result ≡ specs.dequeue_size self.old data.old s }
+        ensures small { result ≤ length data.old - s }
+        ensures same { length data.new ≡ length data.old }
+    {
+        let capacity = self.storage.len();
+        let ahead = capacity - self.read_at;
+        let max_size = if self.used < ahead { self.used } else { ahead };
+        let left = data.len() - s;
+        let size = if max_size < left { max_size } else { left };
+        let mut k: usize = 0;
+        while k < size {
+            data[s + k] = self.storage[self.read_at + k];
+            k = k + 1;
+        }
+        self.read_at = if capacity > 0 { (self.read_at + size) % capacity } else { 0 };
+        self.used = self.used - size;
+        size
+    }
+
+    /// Takes as many bytes as `data` holds from the front of the buffer, and gives how many that was.
+    #[total]
+    pub fn dequeue_slice(&mut self, data: &mut [u8]) -> usize
+        ensures { (self.new, data.new, result) ≡ specs.dequeue_slice self.old data.old }
+    {
+        let first = self.dequeue_part(data, 0);
+        let second = self.dequeue_part(data, first);
+        first + second
+    }
+
+    #[total]
+    fn write_part(&mut self, offset: usize, data: &[u8], s: usize) -> usize
+        requires { s ≤ length data.now }
+        ensures { self.new ≡ specs.write_part self.old offset data.now s }
+        ensures size { result ≡ specs.free_size self.old offset (length data.now - s) }
+        ensures small { result ≤ length data.now - s }
+        ensures fits { result ≤ specs.window self.old - offset }
+        ensures grows { (result ≡ 0) ⊎ (offset + result ≤ length self.old.storage) }
+    {
+        let window = self.storage.len() - self.used;
+        if offset > window {
+            return 0;
+        }
+        let start_at = self.get_idx(self.used + offset);
+        let left = data.len() - s;
+        let clamped = window - offset;
+        let mut size = if left < clamped { left } else { clamped };
+        let until_end = self.storage.len() - start_at;
+        if size > until_end {
+            size = until_end;
+        }
+        let mut k: usize = 0;
+        while k < size {
+            self.storage[start_at + k] = data[s + k];
+            k = k + 1;
+        }
+        size
+    }
+
+    /// Writes `data` into the free space from `offset`, without making it part of the buffer, and gives how much fit.
+    #[total]
+    pub fn write_unallocated(&mut self, offset: usize, data: &[u8]) -> usize
+        ensures { (self.new, result) ≡ specs.write_unallocated self.old offset data.now }
+    {
+        let first = self.write_part(offset, data, 0);
+        let _capacity = self.storage.len();
+        let next = if first == 0 { offset } else { offset + first };
+        let second = self.write_part(next, data, first);
+        first + second
+    }
+
+    /// Makes `count` bytes of the free space part of the buffer, or as many as there are.
+    #[total]
+    pub fn enqueue_unallocated(&mut self, count: usize)
+        ensures { self.new ≡ specs.enqueue_unallocated self.old count }
+    {
+        let window = self.storage.len() - self.used;
+        self.used = self.used + if count < window { count } else { window };
+    }
+
+    #[total]
+    fn used_size(&self, offset: usize, size: usize) -> usize
+        ensures { result ≡ specs.used_size self.now offset size }
+        ensures fits { result ≤ self.now.length - offset }
+        ensures wraps { specs.index self.now offset + result ≤ length self.now.storage }
+    {
+        if offset > self.used {
+            return 0;
+        }
+        let start_at = self.get_idx(offset);
+        let clamped = self.used - offset;
+        let mut n = if size < clamped { size } else { clamped };
+        let until_end = self.storage.len() - start_at;
+        if n > until_end {
+            n = until_end;
+        }
+        n
+    }
+
+    /// A copy of the bytes of the buffer from `offset`, at most `size` of them, up to the end of the storage.
+    #[total]
+    pub fn allocated(&self, offset: usize, size: usize) -> Vec<u8>
+        ensures { result ≡ specs.allocated self.now offset size }
+    {
+        let n = self.used_size(offset, size);
+        let start_at = if offset > self.used { 0 } else { self.get_idx(offset) };
+        let mut out: Vec<u8> = Vec::new();
+        let mut k: usize = 0;
+        while k < n {
+            out.push(self.storage[start_at + k]);
+            k = k + 1;
+        }
+        out
+    }
+
+    #[total]
+    fn read_part(&self, offset: usize, data: &mut [u8], s: usize) -> usize
+        requires { s ≤ length data.old }
+        ensures { data.new ≡ specs.read_part self.now offset data.old s }
+        ensures size { result ≡ specs.used_size self.now offset (length data.old - s) }
+        ensures grows { (result ≡ 0) ⊎ (offset + result ≤ length self.now.storage) }
+        ensures small { result ≤ length data.old - s }
+        ensures same { length data.new ≡ length data.old }
+    {
+        let n = self.used_size(offset, data.len() - s);
+        let start_at = if offset > self.used { 0 } else { self.get_idx(offset) };
+        let mut k: usize = 0;
+        while k < n {
+            data[s + k] = self.storage[start_at + k];
+            k = k + 1;
+        }
+        n
+    }
+
+    /// Copies the bytes of the buffer from `offset` into `data`, as many as fit, and gives how many that was.
+    #[total]
+    pub fn read_allocated(&self, offset: usize, data: &mut [u8]) -> usize
+        ensures { (data.new, result) ≡ specs.read_allocated self.now offset data.old }
+    {
+        let first = self.read_part(offset, data, 0);
+        let _capacity = self.storage.len();
+        let next = if first == 0 { offset } else { offset + first };
+        let second = self.read_part(next, data, first);
+        first + second
+    }
+
+    /// Drops `count` bytes from the front of the buffer, or as many as there are.
+    #[total]
+    pub fn dequeue_allocated(&mut self, count: usize)
+        ensures { self.new ≡ specs.dequeue_allocated self.old count }
+    {
+        let n = if count < self.used { count } else { self.used };
+        self.read_at = self.get_idx(n);
+        self.used = self.used - n;
+    }
+}
+
+// ---- The assembler
+
+/// A hole of `hole_size` bytes, then `data_size` bytes of data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+struct Contig {
+    hole_size: usize,
+    data_size: usize,
+}
+
+impl Model for Contig {
+    ghost Value = { specs.Contig };
+    ghost Contig = { λ hole_size data_size. record { hole_size = hole_size; data_size = data_size } };
+}
+
+const MOST: usize = 18446744073709551615;
+
+#[total]
+fn sat(a: usize, b: usize) -> usize
+    ensures { result ≡ specs.sat a b }
+{
+    if a > MOST - b { MOST } else { a + b }
+}
+
+#[total]
+fn less(a: usize, b: usize) -> usize
+    ensures { result ≡ a - b }
+{
+    if a < b { 0 } else { a - b }
+}
+
+#[total]
+fn total(c: Contig) -> usize
+    ensures { result ≡ specs.total c }
+{
+    sat(c.hole_size, c.data_size)
+}
+
+/// The ranges of data that came out of order, as `smoltcp::storage::Assembler` with its 4 contigs. Offsets count
+/// from the end of the data that is in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Assembler {
+    contigs: [Contig; 4],
+}
+
+impl Model for Assembler {
+    ghost Value = { List specs.Contig };
+    ghost Assembler = { λ contigs. contigs };
+}
+
+impl Assembler {
+    #[total]
+    pub fn new() -> Assembler
+        ensures { result ≡ specs.fresh }
+    {
+        let empty = Contig { hole_size: 0, data_size: 0 };
+        Assembler { contigs: [empty, empty, empty, empty] }
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ specs.fresh }
+    {
+        let empty = Contig { hole_size: 0, data_size: 0 };
+        self.contigs = [empty, empty, empty, empty];
+    }
+
+    /// The data at offset 0, if there is no hole before it.
+    #[total]
+    pub fn peek_front(&self) -> usize
+        ensures { result ≡ cond (eqb (specs.at self.now 0).hole_size 0) (specs.at self.now 0).data_size 0 }
+    {
+        let front = self.contigs[0];
+        if front.hole_size != 0 { 0 } else { front.data_size }
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ not (specs.has_data (specs.at self.now 0)) }
+    {
+        self.contigs[0].data_size == 0
+    }
+
+    /// The range of data of contig `n`, from and to an offset, if it has data.
+    #[total]
+    pub fn data_range(&self, n: usize) -> Option<(usize, usize)>
+        requires { n < 4 }
+        ensures { result ≡ specs.data_range self.now n }
+    {
+        let mut offset: usize = 0;
+        let mut k: usize = 0;
+        while k < n {
+            offset = sat(offset, total(self.contigs[k]));
+            k = k + 1;
+        }
+        let left = sat(offset, self.contigs[n].hole_size);
+        let right = sat(left, self.contigs[n].data_size);
+        if left < right { Some((left, right)) } else { None }
+    }
+
+    #[total]
+    fn find(&self, offset: usize) -> (usize, usize)
+        ensures { result ≡ specs.find self.now offset 0 4 }
+        ensures below { result.0 ≤ 4 }
+    {
+        let mut off = offset;
+        let mut i: usize = 0;
+        let mut fuel: usize = 4;
+        'find: while fuel > 0 {
+            if i == 4 || self.contigs[i].data_size == 0 || off <= total(self.contigs[i]) {
+                break 'find;
+            }
+            off = off - total(self.contigs[i]);
+            i = i + 1;
+            fuel = fuel - 1;
+        }
+        (i, off)
+    }
+
+    #[total]
+    fn back(&mut self, i: usize)
+        requires { i < 4 }
+        ensures { self.new ≡ specs.back self.old i 3 }
+    {
+        let mut k: usize = 3;
+        while k > i {
+            self.contigs[k] = self.contigs[k - 1];
+            k = k - 1;
+        }
+    }
+
+    #[total]
+    fn take_in(&mut self, i: usize, e: usize) -> usize
+        requires { i < 4 }
+        ensures { (self.new, result) ≡ specs.take_in self.old i (i + 1) e (4 - (i + 1)) }
+        ensures below { i + 1 ≤ result × result ≤ 4 }
+    {
+        let mut j = i + 1;
+        while j < 4 && self.contigs[j].data_size != 0
+            && sat(total(self.contigs[i]), self.contigs[j].hole_size) <= e
+        {
+            let grown = sat(self.contigs[i].data_size, total(self.contigs[j]));
+            self.contigs[i].data_size = grown;
+            j = j + 1;
+        }
+        j
+    }
+
+    #[total]
+    fn forward(&mut self, i: usize, shift: usize)
+        requires { i < 4 }
+        requires small { shift < 4 }
+        ensures { self.new ≡ specs.forward self.old (i + 1) shift (4 - (i + 1)) }
+    {
+        let mut x = i + 1;
+        'move: while x < 4 {
+            if self.contigs[x].data_size == 0 {
+                break 'move;
+            }
+            self.contigs[x] = if x + shift < 4 { self.contigs[x + shift] } else { Contig { hole_size: 0, data_size: 0 } };
+            x = x + 1;
+        }
+    }
+
+    #[total]
+    fn merge(&mut self, i: usize, e: usize)
+        requires { i < 4 }
+        ensures { self.new ≡ specs.merged self.old i e }
+    {
+        let j = self.take_in(i, e);
+        let shift = j - i - 1;
+        if shift != 0 {
+            self.forward(i, shift);
+        }
+        self.extend(i, e);
+    }
+
+    #[total]
+    fn extend(&mut self, i: usize, e: usize)
+        requires { i < 4 }
+        ensures { self.new ≡ specs.extended self.old i e }
+    {
+        let t = total(self.contigs[i]);
+        if e > t {
+            let left = e - t;
+            self.contigs[i].data_size = sat(self.contigs[i].data_size, left);
+            if i + 1 < 4 && self.contigs[i + 1].data_size != 0 {
+                self.contigs[i + 1].hole_size = less(self.contigs[i + 1].hole_size, left);
+            }
+        }
+    }
+
+    /// Records `size` bytes of data at `offset`. False if that would need more than 4 contigs; then nothing changes.
+    #[total]
+    pub fn add(&mut self, offset: usize, size: usize) -> bool
+        ensures { (self.new, result) ≡ specs.add self.old offset size }
+    {
+        if size == 0 {
+            return true;
+        }
+        let (i, off) = self.find(offset);
+        if i == 4 {
+            return false;
+        }
+        let c = self.contigs[i];
+        if c.data_size == 0 {
+            self.contigs[i] = Contig { hole_size: off, data_size: size };
+            return true;
+        }
+        let e = sat(off, size);
+        if off < c.hole_size {
+            if e < c.hole_size {
+                if self.contigs[3].data_size != 0 {
+                    return false;
+                }
+                self.back(i);
+                self.contigs[i] = Contig { hole_size: off, data_size: size };
+                self.contigs[i + 1] = Contig { hole_size: c.hole_size - e, data_size: c.data_size };
+                return true;
+            }
+            self.contigs[i] = Contig { hole_size: off, data_size: total(c) - off };
+        }
+        self.merge(i, e);
+        true
+    }
+
+    #[total]
+    fn forward_one(&mut self)
+        ensures { self.new ≡ specs.forward_one self.old 0 3 }
+    {
+        let mut i: usize = 0;
+        'move: while i < 3 {
+            if self.contigs[i].data_size == 0 {
+                return;
+            }
+            self.contigs[i] = self.contigs[i + 1];
+            i = i + 1;
+        }
+        self.contigs[3] = Contig { hole_size: 0, data_size: 0 };
+    }
+
+    /// Takes the data at offset 0, if there is no hole before it, and gives its size.
+    #[total]
+    pub fn remove_front(&mut self) -> usize
+        ensures { (self.new, result) ≡ specs.remove_front self.old }
+    {
+        let front = self.contigs[0];
+        if front.hole_size != 0 || front.data_size == 0 {
+            0
+        } else {
+            self.forward_one();
+            front.data_size
+        }
+    }
+
+    /// Records the data, then takes what is in order. None if that would need more than 4 contigs.
+    #[total]
+    pub fn add_then_remove_front(&mut self, offset: usize, size: usize) -> Option<usize>
+        ensures { (self.new, result) ≡ specs.add_then_remove_front self.old offset size }
+    {
+        if offset == 0 && size < self.contigs[0].hole_size {
+            self.contigs[0].hole_size = self.contigs[0].hole_size - size;
+            return Some(size);
+        }
+        if !self.add(offset, size) {
+            return None;
+        }
+        Some(self.remove_front())
+    }
+}

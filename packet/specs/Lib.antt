@@ -1,0 +1,94 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- smoltcp 0.14.0's PacketBuffer, as definitions that follow the crate's code.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, set, replicate
+from Rattle.smoltcp.types use IpAddress
+from Rattle.storage.specs use Ring, capacity, window, contiguous_window, empty, enqueue_slice, enqueue_unallocated,
+    dequeue_allocated, allocated
+
+pub record Header : Type 0 where
+  pub addr : IpAddress
+  pub port : ℕ
+  pub local : Option IpAddress
+
+pub record Slot : Type 0 where
+  pub size : ℕ
+  pub header : Option Header
+
+pub record Packets : Type 0 where
+  pub slots : List Slot
+  pub read : ℕ
+  pub used : ℕ
+  pub payload : Ring
+
+abbrev pub blank : Slot
+blank = record { size = 0; header = None }
+
+abbrev pub new : ℕ → List ℕ → Packets
+new n m = record { slots = replicate n blank; read = 0; used = 0; payload = empty m }
+
+abbrev pub reset : Packets → Packets
+reset b = record b { payload = empty b.payload.storage; read = 0; used = 0 }
+
+abbrev pub s_index : Packets → ℕ → ℕ
+s_index b i = cond (eqb (length b.slots) 0) 0 ((b.read + i) % length b.slots)
+
+abbrev pub push : Packets → Slot → Packets
+push b x = record b { slots = set b.slots (s_index b b.used) x; used = b.used + 1 }
+
+abbrev pub pop : Packets → Packets
+pop b = record b { read = s_index b 1; used = b.used - 1 }
+
+abbrev pub front : Packets → Slot
+front b = get_or b.slots b.read blank
+
+abbrev pub place : Packets → List ℕ → Header → Packets × Bool
+place b d h =
+  cond (eqb b.used (length b.slots)) (b, false)
+    (record (push b (record { size = length d; header = Some h })) { payload = (enqueue_slice b.payload d).0 }, true)
+
+abbrev pub enqueue_with : Packets → List ℕ → Header → Packets × Bool
+enqueue_with b d h =
+  cond (ltb (window b.payload) (length d)) (b, false)
+  (cond (ltb (contiguous_window b.payload) (length d))
+     (cond (ltb (window b.payload - contiguous_window b.payload) (length d)) (b, false)
+        (place (record (push b (record { size = contiguous_window b.payload; header = None })) {
+                  payload = enqueue_unallocated b.payload (contiguous_window b.payload) }) d h))
+     (place b d h))
+
+abbrev pub cleared : Ring → Ring
+cleared r = cond (eqb r.length 0) (empty r.storage) r
+
+abbrev pub enqueue : Packets → List ℕ → Header → Packets × Bool
+enqueue b d h =
+  cond (ltb (capacity b.payload) (length d) || eqb b.used (length b.slots)) (b, false)
+    (enqueue_with (record b { payload = cleared b.payload }) d h)
+
+abbrev pub unpad : Packets → Option Header → Packets
+unpad b None = record (pop b) { payload = dequeue_allocated b.payload (front b).size }
+unpad b (Some _) = b
+
+abbrev pub unpadded : Packets → Packets
+unpadded b = cond (eqb b.used 0) b (unpad b (front b).header)
+
+abbrev pub peeked : Packets → Option Header → Option (Header × List ℕ)
+peeked b None = None
+peeked b (Some h) = Some (h, allocated b.payload 0 (front b).size)
+
+abbrev pub peek : Packets → Packets × Option (Header × List ℕ)
+peek b = (unpadded b, cond (eqb (unpadded b).used 0) None (peeked (unpadded b) (front (unpadded b)).header))
+
+abbrev pub taken : Packets → Packets
+taken b = record (pop b) { payload = dequeue_allocated b.payload (front b).size }
+
+abbrev pub dequeue_at : Packets → Packets × Option (Header × List ℕ)
+dequeue_at b = cond (eqb b.used 0) (b, None) (taken b, peeked b (front b).header)
+
+abbrev pub dequeue : Packets → Packets × Option (Header × List ℕ)
+dequeue b = dequeue_at (unpadded b)

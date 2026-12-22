@@ -1,0 +1,14 @@
+# The same benchmark, with the Rust crate.
+[package]
+name = "bench-rust"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+smoltcp = "=0.14.0"
+
+[profile.release]
+lto = true
+codegen-units = 1

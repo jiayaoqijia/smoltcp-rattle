@@ -1,0 +1,374 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! smoltcp's UDP socket: datagrams in a ring of packets each way. Each function's contract is the definition of the
+//! same name in `udp/specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use smoltcp::{IpAddress, UdpRepr};
+use packet::{Header, PacketBuffer};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct IpEndpoint {
+    pub addr: IpAddress,
+    pub port: u16,
+}
+
+impl Model for IpEndpoint {
+    ghost Value = { specs.Endpoint };
+    ghost IpEndpoint = { λ addr port. record { addr = addr; port = port } };
+}
+
+/// What a socket listens on: a port, and an address or any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct IpListenEndpoint {
+    pub addr: Option<IpAddress>,
+    pub port: u16,
+}
+
+impl Model for IpListenEndpoint {
+    ghost Value = { specs.Listen };
+    ghost IpListenEndpoint = { λ addr port. record { addr = addr; port = port } };
+}
+
+/// Where a datagram came from or goes to, and the local address it went to or is to go from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct UdpMetadata {
+    pub endpoint: IpEndpoint,
+    pub local_address: Option<IpAddress>,
+}
+
+impl Model for UdpMetadata {
+    ghost Value = { specs.Meta };
+    ghost UdpMetadata = { λ endpoint local_address. record { endpoint = endpoint; local_address = local_address } };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum BindError {
+    InvalidState,
+    Unaddressable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum SendError {
+    Unaddressable,
+    BufferFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum RecvError {
+    Exhausted,
+    Truncated,
+}
+
+/// Whether two addresses are the same.
+#[total]
+pub fn same_addr(a: IpAddress, b: IpAddress) -> bool
+    ensures { result ≡ specs.ip_eq a b }
+{
+    match (a, b) {
+        (IpAddress::Ipv4(x), IpAddress::Ipv4(y)) => x == y,
+        (IpAddress::Ipv6(x), IpAddress::Ipv6(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether the address is 0.0.0.0 or ::.
+#[total]
+pub fn is_unspecified(a: IpAddress) -> bool
+    ensures { result ≡ specs.is_unspecified a }
+{
+    match a {
+        IpAddress::Ipv4(x) => x == 0,
+        IpAddress::Ipv6(x) => x == 0,
+    }
+}
+
+/// Whether the address is a multicast address: 224.0.0.0/4, or ff00::/8.
+#[total]
+pub fn is_multicast(a: IpAddress) -> bool
+    ensures { result ≡ specs.is_multicast a }
+{
+    match a {
+        IpAddress::Ipv4(x) => x / 268435456 == 14,
+        IpAddress::Ipv6(x) => x / 1329227995784915872903807060280344576 == 255,
+    }
+}
+
+#[total]
+fn header_of(meta: UdpMetadata) -> Header
+    ensures { result ≡ specs.header_of meta }
+{
+    Header { addr: meta.endpoint.addr, port: meta.endpoint.port, local: meta.local_address }
+}
+
+#[total]
+fn meta_of(h: Header) -> UdpMetadata
+    ensures { result ≡ specs.meta_of h }
+{
+    UdpMetadata { endpoint: IpEndpoint { addr: h.addr, port: h.port }, local_address: h.local }
+}
+
+/// Copies `bytes` over the front of `data`, which is at least as long.
+#[total]
+fn put(data: &mut [u8], bytes: &[u8])
+    requires { length bytes.now ≤ length data.old }
+    ensures { data.new ≡ specs.copy data.old 0 bytes.now 0 (length bytes.now) }
+{
+    let mut k: usize = 0;
+    while k < bytes.len() {
+        data[k] = bytes[k];
+        k = k + 1;
+    }
+}
+
+/// A UDP socket, as `smoltcp::socket::udp::Socket`.
+#[derive(Debug, Drop)]
+pub struct Socket {
+    endpoint: IpListenEndpoint,
+    rx: PacketBuffer,
+    tx: PacketBuffer,
+    hop_limit: Option<u8>,
+}
+
+impl Model for Socket {
+    ghost Value = { specs.Sock };
+    ghost Socket = { λ endpoint rx tx hop_limit. record { endpoint = endpoint; rx = rx; tx = tx; hop_limit = hop_limit } };
+}
+
+impl Socket {
+    #[total]
+    pub fn new(rx: PacketBuffer, tx: PacketBuffer) -> Socket
+        ensures { result ≡ specs.new rx tx }
+    {
+        Socket { endpoint: IpListenEndpoint { addr: None, port: 0 }, rx, tx, hop_limit: None }
+    }
+
+    #[total]
+    pub fn endpoint(&self) -> IpListenEndpoint
+        ensures { result ≡ self.now.endpoint }
+    {
+        self.endpoint
+    }
+
+    #[total]
+    pub fn hop_limit(&self) -> Option<u8>
+        ensures { result ≡ self.now.hop_limit }
+    {
+        self.hop_limit
+    }
+
+    /// Sets the hop limit, but not to 0: then it gives `false` and changes nothing.
+    #[total]
+    pub fn set_hop_limit(&mut self, hop_limit: Option<u8>) -> bool
+        ensures { (self.new, result) ≡ specs.set_hop_limit self.old hop_limit }
+    {
+        match hop_limit {
+            Some(0) => false,
+            _ => {
+                self.hop_limit = hop_limit;
+                true
+            }
+        }
+    }
+
+    /// The hop limit of the datagrams sent: the one set, or 64.
+    #[total]
+    pub fn hop(&self) -> u8
+        ensures { result ≡ specs.hop self.now }
+    {
+        match self.hop_limit {
+            Some(h) => h,
+            None => 64,
+        }
+    }
+
+    #[total]
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ specs.is_open self.now }
+    {
+        self.endpoint.port != 0
+    }
+
+    #[total]
+    pub fn bind(&mut self, endpoint: IpListenEndpoint) -> Result<(), BindError>
+        ensures { (self.new, result) ≡ specs.bind self.old endpoint }
+    {
+        if endpoint.port == 0 {
+            return Err(BindError::Unaddressable);
+        }
+        if self.endpoint.port != 0 {
+            return Err(BindError::InvalidState);
+        }
+        self.endpoint = endpoint;
+        Ok(())
+    }
+
+    #[total]
+    pub fn close(&mut self)
+        ensures { self.new ≡ specs.close self.old }
+    {
+        self.endpoint = IpListenEndpoint { addr: None, port: 0 };
+        self.tx.reset();
+        self.rx.reset();
+    }
+
+    #[total]
+    pub fn can_send(&self) -> bool
+        ensures { result ≡ not (eqb self.now.tx.used (length self.now.tx.slots)) }
+    {
+        !self.tx.is_full()
+    }
+
+    #[total]
+    pub fn can_recv(&self) -> bool
+        ensures { result ≡ not (eqb self.now.rx.used 0) }
+    {
+        !self.rx.is_empty()
+    }
+
+    #[total]
+    pub fn packet_recv_capacity(&self) -> usize
+        ensures { result ≡ length self.now.rx.slots }
+    {
+        self.rx.packet_capacity()
+    }
+
+    #[total]
+    pub fn packet_send_capacity(&self) -> usize
+        ensures { result ≡ length self.now.tx.slots }
+    {
+        self.tx.packet_capacity()
+    }
+
+    #[total]
+    pub fn payload_recv_capacity(&self) -> usize
+        ensures { result ≡ length self.now.rx.payload.storage }
+    {
+        self.rx.payload_capacity()
+    }
+
+    #[total]
+    pub fn payload_send_capacity(&self) -> usize
+        ensures { result ≡ length self.now.tx.payload.storage }
+    {
+        self.tx.payload_capacity()
+    }
+
+    #[total]
+    pub fn send_queue(&self) -> usize
+        ensures { result ≡ self.now.tx.payload.length }
+    {
+        self.tx.payload_bytes_count()
+    }
+
+    #[total]
+    pub fn recv_queue(&self) -> usize
+        ensures { result ≡ self.now.rx.payload.length }
+    {
+        self.rx.payload_bytes_count()
+    }
+
+    /// Queues a datagram of these bytes to the endpoint of `meta`, from its local address if it has one.
+    #[total]
+    pub fn send_slice(&mut self, data: &[u8], meta: UdpMetadata) -> Result<(), SendError>
+        ensures { (self.new, result) ≡ specs.send_slice self.old data.now meta }
+    {
+        if self.endpoint.port == 0 || is_unspecified(meta.endpoint.addr) || meta.endpoint.port == 0 {
+            return Err(SendError::Unaddressable);
+        }
+        if self.tx.enqueue(data, header_of(meta)) {
+            Ok(())
+        } else {
+            Err(SendError::BufferFull)
+        }
+    }
+
+    /// Takes the first datagram, and copies it to the front of `data`. If `data` is too short, the datagram is gone
+    /// all the same, and the answer is `Truncated`.
+    #[total]
+    pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<(usize, UdpMetadata), RecvError>
+        ensures { (self.new, data.new, result) ≡ specs.recv_slice self.old data.old }
+    {
+        match self.rx.dequeue() {
+            None => Err(RecvError::Exhausted),
+            Some((h, bytes)) => {
+                if data.len() < bytes.len() {
+                    return Err(RecvError::Truncated);
+                }
+                put(data, &bytes);
+                Ok((bytes.len(), meta_of(h)))
+            }
+        }
+    }
+
+    /// As `recv_slice`, but the datagram stays.
+    #[total]
+    pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<(usize, UdpMetadata), RecvError>
+        ensures { (self.new, data.new, result) ≡ specs.peek_slice self.old data.old }
+    {
+        match self.rx.peek() {
+            None => Err(RecvError::Exhausted),
+            Some((h, bytes)) => {
+                if data.len() < bytes.len() {
+                    return Err(RecvError::Truncated);
+                }
+                put(data, &bytes);
+                Ok((bytes.len(), meta_of(h)))
+            }
+        }
+    }
+
+    /// Whether a datagram to this address and port is for this socket. `broadcast` says whether the interface takes
+    /// the address for a broadcast address.
+    #[total]
+    pub fn accepts(&self, dst: IpAddress, dst_port: u16, broadcast: bool) -> bool
+        ensures { result ≡ specs.accepts self.now dst dst_port broadcast }
+    {
+        if self.endpoint.port != dst_port {
+            return false;
+        }
+        match self.endpoint.addr {
+            None => true,
+            Some(a) => same_addr(a, dst) || broadcast || is_multicast(dst),
+        }
+    }
+
+    /// Takes a datagram that `accepts` said is for this socket, or drops it if there is no room.
+    #[total]
+    pub fn process(&mut self, src: IpAddress, dst: IpAddress, repr: &UdpRepr, payload: &[u8])
+        ensures { self.new ≡ specs.process self.old src dst repr.now payload.now }
+    {
+        let h = Header { addr: src, port: repr.src_port, local: Some(dst) };
+        let _queued = self.rx.enqueue(payload, h);
+    }
+
+    /// The next datagram to send, after the padding in front of it; it stays queued until `sent`.
+    #[total]
+    pub fn peek_send(&mut self) -> Option<(UdpMetadata, Vec<u8>)>
+        ensures { (self.new, result) ≡ specs.peek_send self.old }
+    {
+        match self.tx.peek() {
+            None => None,
+            Some((h, bytes)) => Some((meta_of(h), bytes)),
+        }
+    }
+
+    /// Takes the datagram that `peek_send` gave out of the queue: it was sent, or it can't be.
+    #[total]
+    pub fn sent(&mut self)
+        ensures { self.new ≡ specs.sent self.old }
+    {
+        let _gone = self.tx.dequeue();
+    }
+
+    /// Whether the socket has something to send.
+    #[total]
+    pub fn wants_to_send(&self) -> bool
+        ensures { result ≡ not (eqb self.now.tx.used 0) }
+    {
+        !self.tx.is_empty()
+    }
+}

@@ -1,0 +1,1236 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! smoltcp's `Interface` for one device, Ethernet or IP, with IPv4: addresses, a neighbour cache filled by ARP, one
+//! default gateway, and `poll`, which takes the frames that the device received to the sockets, then sends what the
+//! sockets have to send. A `Device` is a trait, and `Loopback` is one.
+//!
+//! The functions that are part of a socket or of the neighbour cache have exact contracts. `poll` and the code
+//! around it are tested against the crate, and checked to have no overflow and no index out of bounds.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use std::collections::VecDeque;
+use smoltcp::{ArpRepr, Control, EthernetRepr, Icmpv4Repr, IpAddress, Ipv4Repr, TcpRepr, UdpRepr};
+use tcp::{ConnectError, Outgoing, State, Tuple};
+
+// ---- Devices
+
+/// The medium of a device: Ethernet frames, or bare IP packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Medium {
+    Ethernet,
+    Ip,
+}
+
+/// A network device. `receive` gives the next frame that came in, if there is one. `transmit` says whether the device
+/// can take a frame now, and `send` gives it one.
+pub trait Device {
+    fn medium(&self) -> Medium;
+    /// The largest frame, Ethernet header included on Ethernet.
+    fn mtu(&self) -> usize;
+    fn receive(&mut self, now: u64) -> Option<Vec<u8>>;
+    fn transmit(&mut self, now: u64) -> bool;
+    fn send(&mut self, frame: Vec<u8>);
+}
+
+/// A device that gives back each frame that it is sent, as `smoltcp::phy::Loopback`.
+#[derive(Debug, Drop)]
+pub struct Loopback {
+    medium: Medium,
+    queue: VecDeque<Vec<u8>>,
+}
+
+impl Loopback {
+    pub fn new(medium: Medium) -> Loopback {
+        Loopback { medium, queue: VecDeque::new() }
+    }
+}
+
+impl Device for Loopback {
+    fn medium(&self) -> Medium {
+        self.medium
+    }
+
+    fn mtu(&self) -> usize {
+        65535
+    }
+
+    fn receive(&mut self, now: u64) -> Option<Vec<u8>> {
+        self.queue.pop_front()
+    }
+
+    fn transmit(&mut self, now: u64) -> bool {
+        true
+    }
+
+    fn send(&mut self, frame: Vec<u8>) {
+        self.queue.push_back(frame);
+    }
+}
+
+// ---- Sockets
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Kind {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+/// A socket of a set: its kind, and its place among the sockets of that kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Handle {
+    pub kind: Kind,
+    pub index: usize,
+}
+
+/// Whether a socket waits for a neighbour, and until when it stays silent if so, as the crate's socket meta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+struct Meta {
+    waiting: bool,
+    neighbor: IpAddress,
+    silent_until: u64,
+}
+
+/// The sockets of an interface, in the order they were added, which is the order `poll` visits them in.
+#[derive(Debug, Drop)]
+pub struct SocketSet {
+    pub tcp: Vec<tcp::Socket>,
+    pub udp: Vec<udp::Socket>,
+    pub icmp: Vec<icmp::Socket>,
+    order: Vec<Handle>,
+    meta: Vec<Meta>,
+}
+
+impl SocketSet {
+    pub fn new() -> SocketSet {
+        SocketSet { tcp: Vec::new(), udp: Vec::new(), icmp: Vec::new(), order: Vec::new(), meta: Vec::new() }
+    }
+
+    fn added(&mut self, kind: Kind, index: usize) -> Handle {
+        let h = Handle { kind, index };
+        self.order.push(h);
+        self.meta.push(Meta { waiting: false, neighbor: IpAddress::Ipv4(0), silent_until: 0 });
+        h
+    }
+
+    pub fn add_tcp(&mut self, s: tcp::Socket) -> Handle {
+        let n = self.tcp.len();
+        self.tcp.push(s);
+        self.added(Kind::Tcp, n)
+    }
+
+    pub fn add_udp(&mut self, s: udp::Socket) -> Handle {
+        let n = self.udp.len();
+        self.udp.push(s);
+        self.added(Kind::Udp, n)
+    }
+
+    pub fn add_icmp(&mut self, s: icmp::Socket) -> Handle {
+        let n = self.icmp.len();
+        self.icmp.push(s);
+        self.added(Kind::Icmp, n)
+    }
+}
+
+// ---- Bytes
+
+fn byte_at(m: &[u8], i: usize) -> u8 {
+    if i < m.len() { m[i] } else { 0 }
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        v.push(0);
+        k = k + 1;
+    }
+    v
+}
+
+/// Copies `src` to `dst` at `off`, if it fits.
+fn put_at(dst: &mut [u8], off: usize, src: &[u8]) {
+    if off > dst.len() || src.len() > dst.len() - off {
+        return;
+    }
+    let mut k: usize = 0;
+    while k < src.len() {
+        dst[off + k] = src[k];
+        k = k + 1;
+    }
+}
+
+fn tail(m: &[u8], k: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i: usize = k;
+    while i < m.len() {
+        v.push(m[i]);
+        i = i + 1;
+    }
+    v
+}
+
+fn part(m: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i: usize = from;
+    while i < to && i < m.len() {
+        v.push(m[i]);
+        i = i + 1;
+    }
+    v
+}
+
+fn v4(a: IpAddress) -> Option<u32> {
+    match a {
+        IpAddress::Ipv4(x) => Some(x),
+        IpAddress::Ipv6(_) => None,
+    }
+}
+
+const BROADCAST_HW: u64 = 281474976710655;
+
+/// An IPv4 packet: the header from `repr`, whose `payload_len` is the payload's length, and the payload.
+fn ipv4_packet(repr: &Ipv4Repr, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > 65515 {
+        return None;
+    }
+    let mut b = zeros(20 + payload.len());
+    match repr.emit(&mut b) {
+        Ok(()) => {}
+        Err(_) => return None,
+    }
+    put_at(&mut b, 20, payload);
+    Some(b)
+}
+
+fn tcp_segment(o: &Outgoing) -> Option<Vec<u8>> {
+    let hl = o.repr.header_len();
+    if hl > 60 || o.payload.len() > 65000 {
+        return None;
+    }
+    let mut seg = zeros(hl + o.payload.len());
+    put_at(&mut seg, hl, &o.payload);
+    match o.repr.emit(&mut seg, o.src_addr, o.dst_addr) {
+        Ok(()) => Some(seg),
+        Err(_) => None,
+    }
+}
+
+fn udp_datagram(repr: &UdpRepr, src: IpAddress, dst: IpAddress, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > 65000 {
+        return None;
+    }
+    let mut d = zeros(8 + payload.len());
+    put_at(&mut d, 8, payload);
+    match repr.emit(&mut d, src, dst, payload.len()) {
+        Ok(()) => Some(d),
+        Err(_) => None,
+    }
+}
+
+/// An ICMPv4 destination unreachable message with this code, about the packet with header `repr` and this payload.
+fn unreachable_msg(code: u8, repr: &Ipv4Repr, payload: &[u8]) -> Option<Vec<u8>> {
+    let n = if payload.len() < 528 { payload.len() } else { 528 };
+    let mut m = zeros(28 + n);
+    if m.len() < 28 {
+        return None;
+    }
+    m[0] = 3;
+    m[1] = code;
+    let mut head = zeros(20);
+    match repr.emit(&mut head) {
+        Ok(()) => {}
+        Err(_) => return None,
+    }
+    put_at(&mut m, 8, &head);
+    let data = part(payload, 0, n);
+    put_at(&mut m, 28, &data);
+    let sum = smoltcp::data(&m);
+    let c = 65535 - sum;
+    m[2] = (c / 256) as u8;
+    m[3] = (c % 256) as u8;
+    Some(m)
+}
+
+// ---- The interface
+
+/// An entry of the neighbour cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Neighbor {
+    pub ip: u32,
+    pub hw: u64,
+    pub expires_at: u64,
+}
+
+impl Model for Neighbor {
+    ghost Value = { specs.Neighbor };
+    ghost Neighbor = { λ ip hw expires_at. record { ip = ip; hw = hw; expires_at = expires_at } };
+}
+
+/// An IPv4 address and the length of its network prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Cidr {
+    pub address: u32,
+    pub prefix_len: u8,
+}
+
+impl Model for Cidr {
+    ghost Value = { specs.Cidr };
+    ghost Cidr = { λ address prefix_len. record { address = address; prefix_len = prefix_len } };
+}
+
+// ---- Addresses and routes, with exact contracts
+
+/// The mask of a prefix of this length.
+#[total]
+pub fn netmask(prefix_len: u8) -> u32
+    ensures { result ≡ specs.netmask prefix_len }
+{
+    if prefix_len == 0 || prefix_len > 32 {
+        return 0;
+    }
+    ((4294967295u64 << (32 - prefix_len)) % 4294967296) as u32
+}
+
+/// Whether the network of `c` has `a`.
+#[total]
+pub fn contains(c: Cidr, a: u32) -> bool
+    ensures { result ≡ specs.contains c a }
+{
+    let m = netmask(c.prefix_len);
+    (c.address & m) == (a & m)
+}
+
+/// The broadcast address of the network of `c`, which a prefix of 31 or 32 bits doesn't have.
+#[total]
+pub fn cidr_broadcast(c: Cidr) -> Option<u32>
+    ensures { result ≡ specs.broadcast_of c }
+{
+    if c.prefix_len >= 31 {
+        return None;
+    }
+    let m = netmask(c.prefix_len);
+    Some((c.address & m) | (4294967295 - m))
+}
+
+/// Not the broadcast address, not multicast, not 0.0.0.0.
+#[total]
+pub fn plain_unicast(a: u32) -> bool
+    ensures { result ≡ specs.plain_unicast a }
+{
+    a != 4294967295 && a / 268435456 != 14 && a != 0
+}
+
+#[total]
+pub fn in_network(addrs: &[Cidr], a: u32) -> bool
+    ensures { result ≡ specs.in_network addrs.now a }
+{
+    for &c in addrs {
+        if contains(c, a) {
+            return true;
+        }
+    }
+    false
+}
+
+#[total]
+pub fn has_addr(addrs: &[Cidr], a: u32) -> bool
+    ensures { result ≡ specs.has_addr addrs.now a }
+{
+    for &c in addrs {
+        if c.address == a {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `a` is 255.255.255.255 or the broadcast address of one of the networks.
+#[total]
+pub fn is_broadcast(addrs: &[Cidr], a: u32) -> bool
+    ensures { result ≡ specs.is_broadcast addrs.now a }
+{
+    if a == 4294967295 {
+        return true;
+    }
+    for &c in addrs {
+        match cidr_broadcast(c) {
+            Some(b) => {
+                if b == a {
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+/// The local address to send to `dst` from, as the crate's `get_source_address_ipv4`: the first in `dst`'s network,
+/// else the first.
+#[total]
+pub fn source(addrs: &[Cidr], dst: u32) -> Option<u32>
+    ensures { result ≡ specs.source addrs.now dst }
+{
+    let mut first: Option<u32> = None;
+    for &c in addrs {
+        if contains(c, dst) {
+            return Some(c.address);
+        }
+        if first.is_none() {
+            first = Some(c.address);
+        }
+    }
+    first
+}
+
+/// Where a packet to `a` goes first: to `a` itself in one of the networks, or broadcast, else to the gateway.
+#[total]
+pub fn route(addrs: &[Cidr], gateway: Option<u32>, a: u32) -> Option<u32>
+    ensures { result ≡ specs.route addrs.now gateway a }
+{
+    if in_network(addrs, a) || a == 4294967295 {
+        return Some(a);
+    }
+    gateway
+}
+
+// ---- The neighbour cache, with exact contracts
+
+/// The place of `ip`'s entry.
+#[total]
+pub fn find(ns: &[Neighbor], ip: u32) -> Option<usize>
+    ensures { result ≡ specs.find ns.now ip }
+{
+    let mut k: usize = 0;
+    while k < ns.len() {
+        if ns[k].ip == ip {
+            return Some(k);
+        }
+        k = k + 1;
+    }
+    None
+}
+
+/// `ip`'s hardware address, if its entry has not expired.
+#[total]
+pub fn lookup(ns: &[Neighbor], ip: u32, now: u64) -> Option<u64>
+    ensures { result ≡ specs.lookup ns.now ip now }
+{
+    for &n in ns {
+        if n.ip == ip {
+            return if now < n.expires_at { Some(n.hw) } else { None };
+        }
+    }
+    None
+}
+
+/// The place of the entry that expires first, the first of them if several do.
+#[total]
+pub fn oldest(ns: &[Neighbor]) -> usize
+    ensures { result ≡ specs.oldest ns.now }
+{
+    if ns.len() == 0 {
+        return 0;
+    }
+    let mut best: usize = 0;
+    let mut e: u64 = ns[0].expires_at;
+    let mut k: usize = 1;
+    while k < ns.len() {
+        if ns[k].expires_at < e {
+            best = k;
+            e = ns[k].expires_at;
+        }
+        k = k + 1;
+    }
+    best
+}
+
+#[total]
+fn later(t: u64, d: u64) -> u64
+    ensures { result ≡ specs.later t d }
+{
+    if t > 18446744073709551615 - d { 18446744073709551615 } else { t + d }
+}
+
+/// Fills the cache as the crate's: an entry for `ip` is replaced; else a new one goes at the end, and when the cache
+/// has 8 entries already, the one that expires first goes first, the last taking its place.
+#[total]
+pub fn fill(ns: &mut Vec<Neighbor>, ip: u32, hw: u64, now: u64)
+    ensures { ns.new ≡ specs.fill ns.old ip hw now }
+{
+    let n = Neighbor { ip, hw, expires_at: later(now, NEIGHBOR_LIFETIME) };
+    match find(ns, ip) {
+        Some(k) => {
+            ns[k] = n;
+            return;
+        }
+        None => {}
+    }
+    if ns.len() >= NEIGHBOR_CAPACITY {
+        let k = oldest(ns);
+        let _gone = ns.swap_remove(k);
+    }
+    ns.push(n);
+}
+
+/// Makes `ip`'s entry last a full lifetime from now, if it has hardware address `hw`.
+#[total]
+pub fn refresh(ns: &mut Vec<Neighbor>, ip: u32, hw: u64, now: u64)
+    ensures { ns.new ≡ specs.refresh ns.old ip hw now }
+{
+    match find(ns, ip) {
+        Some(k) => {
+            if ns[k].hw == hw {
+                ns[k] = Neighbor { ip, hw, expires_at: later(now, NEIGHBOR_LIFETIME) };
+            }
+        }
+        None => {}
+    }
+}
+
+/// What a frame that came in is answered with.
+#[derive(Debug, Drop)]
+enum Reply {
+    Arp(ArpRepr),
+    Ip(u32, Vec<u8>),
+}
+
+#[derive(Debug, Drop)]
+enum Lookup {
+    Found(u64),
+    Pending,
+}
+
+const NEIGHBOR_LIFETIME: u64 = 60_000_000;
+const SILENT_TIME: u64 = 1_000_000;
+const NEIGHBOR_CAPACITY: usize = 8;
+
+/// An interface, as `smoltcp::iface::Interface`, with times in microseconds as the sockets have them.
+#[derive(Debug, Drop)]
+pub struct Interface {
+    medium: Medium,
+    hardware_addr: u64,
+    addrs: Vec<Cidr>,
+    gateway: Option<u32>,
+    neighbors: Vec<Neighbor>,
+    silent_until: u64,
+    rand: u64,
+    now: u64,
+}
+
+fn rand_step(s: u64) -> (u64, u32) {
+    let n = s.wrapping_mul(13487996025574088989).wrapping_add(1972432697);
+    let shift = 29 - (n / 2305843009213693952);
+    (n, ((n >> shift) % 4294967296) as u32)
+}
+
+impl Interface {
+    /// An interface with no address and no gateway. On Ethernet its own address is `hardware_addr`, which has to be
+    /// unicast: else the answer is `None`. `seed` is the crate's `random_seed`.
+    pub fn new(medium: Medium, hardware_addr: u64, seed: u64, now: u64) -> Option<Interface> {
+        if medium == Medium::Ethernet && (hardware_addr >= BROADCAST_HW || hardware_addr / 1099511627776 % 2 == 1) {
+            return None;
+        }
+        let mut iface = Interface {
+            medium,
+            hardware_addr,
+            addrs: Vec::new(),
+            gateway: None,
+            neighbors: Vec::new(),
+            silent_until: 0,
+            rand: seed,
+            now,
+        };
+        // What the crate's `Interface::new` draws with its default features.
+        let mut x = iface.rand_u32();
+        while x % 256 == 0 {
+            x = iface.rand_u32();
+        }
+        let mut t = iface.rand_u16();
+        while t == 0 {
+            t = iface.rand_u16();
+        }
+        let mut id = iface.rand_u16();
+        while id == 0 {
+            id = iface.rand_u16();
+        }
+        Some(iface)
+    }
+
+    fn rand_u32(&mut self) -> u32 {
+        let (s, x) = rand_step(self.rand);
+        self.rand = s;
+        x
+    }
+
+    fn rand_u16(&mut self) -> u16 {
+        let n = self.rand_u32();
+        ((n ^ (n >> 16)) % 65536) as u16
+    }
+
+    fn peek_u32(&self) -> u32 {
+        let (_s, x) = rand_step(self.rand);
+        x
+    }
+
+    /// Adds an address, at most two as the crate has, and empties the neighbour cache as the crate does. An address
+    /// that is not unicast, or a third one, is refused.
+    pub fn add_ipv4_addr(&mut self, address: u32, prefix_len: u8) -> bool {
+        if self.addrs.len() >= 2 || prefix_len > 32 || !(plain_unicast(address) || address == 0) {
+            return false;
+        }
+        self.addrs.push(Cidr { address, prefix_len });
+        self.neighbors.clear();
+        true
+    }
+
+    pub fn ipv4_addrs(&self) -> &[Cidr] {
+        &self.addrs
+    }
+
+    /// Sets the default gateway, the one route that this port has, or takes it away.
+    pub fn set_gateway(&mut self, gateway: Option<u32>) {
+        self.gateway = gateway;
+    }
+
+    pub fn neighbors(&self) -> &[Neighbor] {
+        &self.neighbors
+    }
+
+    pub fn has_ip_addr(&self, a: IpAddress) -> bool {
+        match a {
+            IpAddress::Ipv4(x) => has_addr(&self.addrs, x),
+            IpAddress::Ipv6(_) => false,
+        }
+    }
+
+    fn is_broadcast_v4(&self, a: u32) -> bool {
+        is_broadcast(&self.addrs, a)
+    }
+
+    fn is_unicast_v4(&self, a: u32) -> bool {
+        plain_unicast(a) && !is_broadcast(&self.addrs, a)
+    }
+
+    fn in_same_network(&self, a: u32) -> bool {
+        in_network(&self.addrs, a)
+    }
+
+    /// The local address to send to `dst` from: the first in its network, else the first.
+    pub fn source_address(&self, dst: u32) -> Option<u32> {
+        source(&self.addrs, dst)
+    }
+
+    fn first_addr(&self) -> Option<u32> {
+        if self.addrs.len() > 0 { Some(self.addrs[0].address) } else { None }
+    }
+
+    fn route(&self, a: u32) -> Option<u32> {
+        route(&self.addrs, self.gateway, a)
+    }
+
+    fn found(&self, ip: u32) -> Option<u64> {
+        lookup(&self.neighbors, ip, self.now)
+    }
+
+    fn fill(&mut self, ip: u32, hw: u64) {
+        fill(&mut self.neighbors, ip, hw, self.now);
+    }
+
+    fn reset_expiry(&mut self, ip: u32, hw: u64) {
+        refresh(&mut self.neighbors, ip, hw, self.now);
+    }
+
+    fn has_neighbor(&self, a: IpAddress) -> bool {
+        let x = match v4(a) {
+            Some(x) => x,
+            None => return false,
+        };
+        match self.route(x) {
+            Some(r) => match self.medium {
+                Medium::Ethernet => self.found(r).is_some(),
+                Medium::Ip => true,
+            },
+            None => false,
+        }
+    }
+
+    // ---- Sending
+
+    fn frame<D: Device>(&self, device: &mut D, dst_hw: u64, ethertype: u16, payload: &[u8]) {
+        match self.medium {
+            Medium::Ip => device.send(Vec::from(payload)),
+            Medium::Ethernet => {
+                if payload.len() > 65535 {
+                    return;
+                }
+                let mut f = zeros(14 + payload.len());
+                let e = EthernetRepr { src_addr: self.hardware_addr, dst_addr: dst_hw, ethertype };
+                match e.emit(&mut f) {
+                    Ok(()) => {}
+                    Err(_) => return,
+                }
+                put_at(&mut f, 14, payload);
+                device.send(f);
+            }
+        }
+    }
+
+    fn send_arp<D: Device>(&self, device: &mut D, arp: &ArpRepr, dst_hw: u64) {
+        let mut p = zeros(28);
+        match arp.emit(&mut p) {
+            Ok(()) => self.frame(device, dst_hw, 2054, &p),
+            Err(_) => {}
+        }
+    }
+
+    /// The hardware address to send to `dst` with: on a miss, an ARP request goes out, unless one went out in the
+    /// last second, and the packet waits.
+    fn lookup_hw<D: Device>(&mut self, device: &mut D, dst: u32) -> Lookup {
+        if self.medium == Medium::Ip {
+            // As in the crate, a bare IP device needs no route to send.
+            return Lookup::Found(0);
+        }
+        if self.is_broadcast_v4(dst) {
+            return Lookup::Found(BROADCAST_HW);
+        }
+        if dst / 268435456 == 14 {
+            return Lookup::Found(1101088686080 + (dst % 8388608) as u64);
+        }
+        let r = match self.route(dst) {
+            Some(r) => r,
+            None => return Lookup::Pending,
+        };
+        match self.found(r) {
+            Some(hw) => return Lookup::Found(hw),
+            None => {}
+        }
+        if self.now < self.silent_until {
+            return Lookup::Pending;
+        }
+        let src = match self.source_address(r) {
+            Some(s) => s,
+            None => return Lookup::Pending,
+        };
+        let arp = ArpRepr {
+            operation: 1,
+            source_hardware_addr: self.hardware_addr,
+            source_protocol_addr: src,
+            target_hardware_addr: BROADCAST_HW,
+            target_protocol_addr: r,
+        };
+        self.send_arp(device, &arp, BROADCAST_HW);
+        self.silent_until = later(self.now, SILENT_TIME);
+        Lookup::Pending
+    }
+
+    fn ip_mtu(&self, device_mtu: usize) -> usize {
+        match self.medium {
+            Medium::Ethernet => if device_mtu > 14 { device_mtu - 14 } else { 0 },
+            Medium::Ip => device_mtu,
+        }
+    }
+
+    /// Sends an IPv4 packet to `dst` whose bytes are `packet`: `false` if the neighbour is missing. A packet over the
+    /// MTU is dropped, where the crate sends it in fragments.
+    fn dispatch_ip<D: Device>(&mut self, device: &mut D, dst: u32, packet: &[u8]) -> bool {
+        let hw = match self.lookup_hw(device, dst) {
+            Lookup::Found(hw) => hw,
+            Lookup::Pending => return false,
+        };
+        if packet.len() > self.ip_mtu(device.mtu()) {
+            return true;
+        }
+        self.frame(device, hw, 2048, packet);
+        true
+    }
+
+    // ---- What comes in
+
+    fn process_arp(&mut self, payload: &[u8]) -> Option<Reply> {
+        let arp = match ArpRepr::parse(payload) {
+            Ok(a) => a,
+            Err(_) => return None,
+        };
+        if !self.has_ip_addr(IpAddress::Ipv4(arp.target_protocol_addr)) {
+            return None;
+        }
+        if arp.operation != 1 && arp.operation != 2 {
+            return None;
+        }
+        let sha = arp.source_hardware_addr;
+        if !plain_unicast(arp.source_protocol_addr) || sha == BROADCAST_HW || sha / 1099511627776 % 2 == 1 {
+            return None;
+        }
+        if !self.in_same_network(arp.source_protocol_addr) {
+            return None;
+        }
+        self.fill(arp.source_protocol_addr, sha);
+        if arp.operation == 1 {
+            Some(Reply::Arp(ArpRepr {
+                operation: 2,
+                source_hardware_addr: self.hardware_addr,
+                source_protocol_addr: arp.target_protocol_addr,
+                target_hardware_addr: sha,
+                target_protocol_addr: arp.source_protocol_addr,
+            }))
+        } else {
+            None
+        }
+    }
+
+    /// The answer to a packet whose header is `ip`, as the crate's `icmpv4_reply`.
+    fn icmp_reply(&self, ip: &Ipv4Repr, msg: Vec<u8>, echo_reply: bool) -> Option<Reply> {
+        if !self.is_unicast_v4(ip.src_addr) {
+            return None;
+        }
+        let src = if self.is_unicast_v4(ip.dst_addr) {
+            ip.dst_addr
+        } else if self.is_broadcast_v4(ip.dst_addr) && echo_reply {
+            match self.first_addr() {
+                Some(a) => a,
+                None => return None,
+            }
+        } else {
+            return None;
+        };
+        let reply = Ipv4Repr { src_addr: src, dst_addr: ip.src_addr, next_header: 1, payload_len: msg.len(), hop_limit: 64 };
+        match ipv4_packet(&reply, &msg) {
+            Some(p) => Some(Reply::Ip(ip.src_addr, p)),
+            None => None,
+        }
+    }
+
+    fn unreachable(&self, code: u8, ip: &Ipv4Repr, payload: &[u8]) -> Option<Reply> {
+        match unreachable_msg(code, ip, payload) {
+            Some(m) => self.icmp_reply(ip, m, false),
+            None => None,
+        }
+    }
+
+    fn process_icmp(&mut self, sockets: &mut SocketSet, ip: &Ipv4Repr, payload: &[u8]) -> Option<Reply> {
+        let (repr, _off) = match Icmpv4Repr::parse(payload) {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        let data = tail(payload, 8);
+        let mut k: usize = 0;
+        while k < sockets.icmp.len() {
+            if sockets.icmp[k].accepts_v4(&repr) {
+                sockets.icmp[k].process_v4(ip.src_addr, &repr, &data);
+            }
+            k = k + 1;
+        }
+        if repr.request {
+            let answer = Icmpv4Repr { request: false, ident: repr.ident, seq_no: repr.seq_no };
+            self.icmp_reply(ip, icmp::message(&answer, &data), true)
+        } else {
+            None
+        }
+    }
+
+    fn process_udp(&mut self, sockets: &mut SocketSet, ip: &Ipv4Repr, payload: &[u8]) -> Option<Reply> {
+        let src = IpAddress::Ipv4(ip.src_addr);
+        let dst = IpAddress::Ipv4(ip.dst_addr);
+        let (repr, off) = match UdpRepr::parse(src, dst, payload) {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        let end = 256 * byte_at(payload, 4) as usize + byte_at(payload, 5) as usize;
+        let body = part(payload, off, end);
+        let broadcast = self.is_broadcast_v4(ip.dst_addr);
+        let mut k: usize = 0;
+        while k < sockets.udp.len() {
+            if sockets.udp[k].accepts(dst, repr.dst_port, broadcast) {
+                sockets.udp[k].process(src, dst, &repr, &body);
+                return None;
+            }
+            k = k + 1;
+        }
+        self.unreachable(3, ip, payload)
+    }
+
+    fn emit_tcp(o: &Outgoing) -> Option<Reply> {
+        let (s, d) = match (v4(o.src_addr), v4(o.dst_addr)) {
+            (Some(s), Some(d)) => (s, d),
+            _ => return None,
+        };
+        let seg = match tcp_segment(o) {
+            Some(x) => x,
+            None => return None,
+        };
+        let ip = Ipv4Repr { src_addr: s, dst_addr: d, next_header: 6, payload_len: seg.len(), hop_limit: o.hop_limit };
+        match ipv4_packet(&ip, &seg) {
+            Some(p) => Some(Reply::Ip(d, p)),
+            None => None,
+        }
+    }
+
+    fn process_tcp(&mut self, sockets: &mut SocketSet, ip: &Ipv4Repr, payload: &[u8]) -> Option<Reply> {
+        if ip.src_addr == 0 || ip.dst_addr == 0 {
+            return None;
+        }
+        let src = IpAddress::Ipv4(ip.src_addr);
+        let dst = IpAddress::Ipv4(ip.dst_addr);
+        let (repr, hl) = match TcpRepr::parse(src, dst, payload) {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        let body = tail(payload, hl);
+        let mut k: usize = 0;
+        while k < sockets.tcp.len() {
+            if sockets.tcp[k].accepts(src, dst, &repr) {
+                let before = sockets.tcp[k].state();
+                let iss = self.peek_u32();
+                let out = sockets.tcp[k].process(self.now, iss, src, dst, &repr, &body);
+                if before == State::Listen && sockets.tcp[k].state() == State::SynReceived {
+                    let _drawn = self.rand_u32();
+                }
+                return match out {
+                    Some(o) => Interface::emit_tcp(&o),
+                    None => None,
+                };
+            }
+            k = k + 1;
+        }
+        if repr.control == Control::Rst {
+            return None;
+        }
+        let o = tcp::rst_reply(src, dst, &repr, body.len());
+        Interface::emit_tcp(&o)
+    }
+
+    fn process_ipv4(&mut self, sockets: &mut SocketSet, src_hw: u64, packet: &[u8]) -> Option<Reply> {
+        let (ip, ihl) = match Ipv4Repr::parse(packet) {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        // Fragments: this port doesn't put them together, and drops them.
+        if byte_at(packet, 6) % 64 != 0 || byte_at(packet, 6) / 32 % 2 == 1 || byte_at(packet, 7) != 0 {
+            return None;
+        }
+        if !self.is_unicast_v4(ip.src_addr) && ip.src_addr != 0 {
+            return None;
+        }
+        if !self.has_ip_addr(IpAddress::Ipv4(ip.dst_addr)) && ip.dst_addr != 3758096385 && !self.is_broadcast_v4(ip.dst_addr) {
+            return None;
+        }
+        if self.medium == Medium::Ethernet && self.is_unicast_v4(ip.dst_addr) {
+            self.reset_expiry(ip.src_addr, src_hw);
+        }
+        if ihl > packet.len() || ip.payload_len > packet.len() - ihl {
+            return None;
+        }
+        let payload = part(packet, ihl, ihl + ip.payload_len);
+        if ip.next_header == 1 {
+            self.process_icmp(sockets, &ip, &payload)
+        } else if ip.next_header == 17 {
+            self.process_udp(sockets, &ip, &payload)
+        } else if ip.next_header == 6 {
+            self.process_tcp(sockets, &ip, &payload)
+        } else {
+            self.unreachable(2, &ip, &payload)
+        }
+    }
+
+    fn process_frame(&mut self, sockets: &mut SocketSet, frame: &[u8]) -> Option<Reply> {
+        match self.medium {
+            Medium::Ip => {
+                if byte_at(frame, 0) / 16 == 4 {
+                    self.process_ipv4(sockets, 0, frame)
+                } else {
+                    None
+                }
+            }
+            Medium::Ethernet => {
+                let e = match EthernetRepr::parse(frame) {
+                    Ok(e) => e,
+                    Err(_) => return None,
+                };
+                if e.dst_addr != BROADCAST_HW && e.dst_addr / 1099511627776 % 2 == 0 && e.dst_addr != self.hardware_addr {
+                    return None;
+                }
+                let payload = tail(frame, 14);
+                if e.ethertype == 2054 {
+                    self.process_arp(&payload)
+                } else if e.ethertype == 2048 {
+                    self.process_ipv4(sockets, e.src_addr, &payload)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    // ---- What goes out
+
+    fn permitted(&self, m: Meta) -> (bool, Meta) {
+        if !m.waiting {
+            return (true, m);
+        }
+        if self.has_neighbor(m.neighbor) {
+            return (true, Meta { waiting: false, neighbor: m.neighbor, silent_until: m.silent_until });
+        }
+        (self.now >= m.silent_until, m)
+    }
+
+    /// One pass over the sockets: whether a packet went out, and whether the device was full.
+    fn egress<D: Device>(&mut self, device: &mut D, sockets: &mut SocketSet) -> bool {
+        let mtu = self.ip_mtu(device.mtu());
+        let mut sent_any = false;
+        let mut i: usize = 0;
+        while i < sockets.order.len() && i < sockets.meta.len() {
+            let (ok, m) = self.permitted(sockets.meta[i]);
+            sockets.meta[i] = m;
+            let h = sockets.order[i];
+            i = i + 1;
+            if !ok {
+                continue;
+            }
+            // Ok(true): sent; Ok(false): nothing to send; Err(None): the device is full; Err(Some(a)): no neighbour a.
+            let r: Result<bool, Option<IpAddress>> = match h.kind {
+                Kind::Tcp => self.egress_tcp(device, sockets, h.index, mtu),
+                Kind::Udp => self.egress_udp(device, sockets, h.index),
+                Kind::Icmp => self.egress_icmp(device, sockets, h.index),
+            };
+            match r {
+                Ok(true) => sent_any = true,
+                Ok(false) => {}
+                Err(None) => break,
+                Err(Some(a)) => {
+                    if i >= 1 && i - 1 < sockets.meta.len() {
+                        sockets.meta[i - 1] = Meta { waiting: true, neighbor: a, silent_until: later(self.now, SILENT_TIME) };
+                    }
+                }
+            }
+        }
+        sent_any
+    }
+
+    fn egress_tcp<D: Device>(&mut self, device: &mut D, sockets: &mut SocketSet, k: usize, mtu: usize)
+        -> Result<bool, Option<IpAddress>>
+    {
+        if k >= sockets.tcp.len() {
+            return Ok(false);
+        }
+        let has = match sockets.tcp[k].tuple() {
+            Some(t) => self.has_ip_addr(t.local_addr),
+            None => false,
+        };
+        let t = match sockets.tcp[k].dispatch_prepare(self.now, has) {
+            Some(t) => t,
+            None => return Ok(false),
+        };
+        if !sockets.tcp[k].wants(self.now, mtu) {
+            let _none = sockets.tcp[k].dispatch_on(t, self.now, mtu, false);
+            return Ok(false);
+        }
+        let dst = match v4(t.remote_addr) {
+            Some(d) => d,
+            None => {
+                let _lost = sockets.tcp[k].dispatch_on(t, self.now, mtu, false);
+                return Err(Some(t.remote_addr));
+            }
+        };
+        if !device.transmit(self.now) {
+            let _lost = sockets.tcp[k].dispatch_on(t, self.now, mtu, false);
+            return Err(None);
+        }
+        let hw = match self.lookup_hw(device, dst) {
+            Lookup::Found(hw) => hw,
+            Lookup::Pending => {
+                let _lost = sockets.tcp[k].dispatch_on(t, self.now, mtu, false);
+                return Err(Some(t.remote_addr));
+            }
+        };
+        match sockets.tcp[k].dispatch_on(t, self.now, mtu, true) {
+            Some(o) => match Interface::emit_tcp(&o) {
+                Some(Reply::Ip(_d, p)) => {
+                    if p.len() <= mtu {
+                        self.frame(device, hw, 2048, &p);
+                    }
+                    Ok(true)
+                }
+                _ => Ok(true),
+            },
+            None => Ok(false),
+        }
+    }
+
+    fn egress_udp<D: Device>(&mut self, device: &mut D, sockets: &mut SocketSet, k: usize)
+        -> Result<bool, Option<IpAddress>>
+    {
+        if k >= sockets.udp.len() {
+            return Ok(false);
+        }
+        let (meta, bytes) = match sockets.udp[k].peek_send() {
+            Some(x) => x,
+            None => return Ok(false),
+        };
+        let local = sockets.udp[k].endpoint();
+        let src = match meta.local_address {
+            Some(s) => Some(s),
+            None => match local.addr {
+                Some(a) => Some(a),
+                None => match v4(meta.endpoint.addr) {
+                    Some(d) => match self.source_address(d) {
+                        Some(s) => Some(IpAddress::Ipv4(s)),
+                        None => None,
+                    },
+                    None => None,
+                },
+            },
+        };
+        let (s, d) = match (src, meta.endpoint.addr) {
+            (Some(IpAddress::Ipv4(s)), IpAddress::Ipv4(d)) => (s, d),
+            _ => {
+                // No source address, or IPv6, which this port doesn't send: the datagram is dropped.
+                sockets.udp[k].sent();
+                return Ok(false);
+            }
+        };
+        let repr = UdpRepr { src_port: local.port, dst_port: meta.endpoint.port };
+        let dgram = match udp_datagram(&repr, IpAddress::Ipv4(s), IpAddress::Ipv4(d), &bytes) {
+            Some(x) => x,
+            None => {
+                sockets.udp[k].sent();
+                return Ok(false);
+            }
+        };
+        let ip = Ipv4Repr { src_addr: s, dst_addr: d, next_header: 17, payload_len: dgram.len(), hop_limit: sockets.udp[k].hop() };
+        let p = match ipv4_packet(&ip, &dgram) {
+            Some(p) => p,
+            None => {
+                sockets.udp[k].sent();
+                return Ok(false);
+            }
+        };
+        if !device.transmit(self.now) {
+            return Err(None);
+        }
+        if self.dispatch_ip(device, d, &p) {
+            sockets.udp[k].sent();
+            Ok(true)
+        } else {
+            Err(Some(meta.endpoint.addr))
+        }
+    }
+
+    fn egress_icmp<D: Device>(&mut self, device: &mut D, sockets: &mut SocketSet, k: usize)
+        -> Result<bool, Option<IpAddress>>
+    {
+        if k >= sockets.icmp.len() {
+            return Ok(false);
+        }
+        let (addr, bytes) = match sockets.icmp[k].peek_send() {
+            Some(x) => x,
+            None => return Ok(false),
+        };
+        let d = match v4(addr) {
+            Some(d) => d,
+            None => {
+                sockets.icmp[k].sent();
+                return Ok(false);
+            }
+        };
+        let s = match self.source_address(d) {
+            Some(s) => s,
+            None => {
+                sockets.icmp[k].sent();
+                return Ok(false);
+            }
+        };
+        let repr = match icmp::parse_echo(&bytes) {
+            Some(r) => r,
+            None => {
+                sockets.icmp[k].sent();
+                return Ok(false);
+            }
+        };
+        let msg = icmp::message(&repr, &tail(&bytes, 8));
+        let ip = Ipv4Repr { src_addr: s, dst_addr: d, next_header: 1, payload_len: msg.len(), hop_limit: sockets.icmp[k].hop() };
+        let p = match ipv4_packet(&ip, &msg) {
+            Some(p) => p,
+            None => {
+                sockets.icmp[k].sent();
+                return Ok(false);
+            }
+        };
+        if !device.transmit(self.now) {
+            return Err(None);
+        }
+        if self.dispatch_ip(device, d, &p) {
+            sockets.icmp[k].sent();
+            Ok(true)
+        } else {
+            Err(Some(addr))
+        }
+    }
+
+    fn answer<D: Device>(&mut self, device: &mut D, r: Reply) {
+        match r {
+            Reply::Arp(a) => {
+                let hw = a.target_hardware_addr;
+                self.send_arp(device, &a, hw);
+            }
+            Reply::Ip(dst, p) => {
+                let _sent = self.dispatch_ip(device, dst, &p);
+            }
+        }
+    }
+
+    /// Takes every frame that the device has to the sockets, then sends what the sockets have to send, until they
+    /// have nothing more. Whether a frame came in or a packet went out.
+    pub fn poll<D: Device>(&mut self, now: u64, device: &mut D, sockets: &mut SocketSet) -> bool {
+        self.now = now;
+        let mut changed = false;
+        loop {
+            let frame = match device.receive(now) {
+                Some(f) => f,
+                None => break,
+            };
+            if frame.len() == 0 {
+                continue;
+            }
+            changed = true;
+            match self.process_frame(sockets, &frame) {
+                Some(r) => self.answer(device, r),
+                None => {}
+            }
+        }
+        while self.egress(device, sockets) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Opens a connection from TCP socket `k` of `sockets`, as the crate's `connect`: from the local address for
+    /// `remote_addr`, with an initial sequence number from the interface's generator.
+    pub fn connect(&mut self, sockets: &mut SocketSet, k: usize, remote_addr: IpAddress, remote_port: u16, local_port: u16)
+        -> Result<(), ConnectError>
+    {
+        if k >= sockets.tcp.len() {
+            return Err(ConnectError::ConnectInvalidState);
+        }
+        let source = match v4(remote_addr) {
+            Some(d) => match self.source_address(d) {
+                Some(s) => Some(IpAddress::Ipv4(s)),
+                None => None,
+            },
+            None => None,
+        };
+        let iss = self.peek_u32();
+        let r = sockets.tcp[k].connect(remote_addr, remote_port, None, local_port, source, iss);
+        match r {
+            Ok(()) => {
+                let _drawn = self.rand_u32();
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}

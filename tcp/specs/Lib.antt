@@ -1,0 +1,1139 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The TCP socket of smoltcp 0.14.0, as definitions. Each function of `tcp/src/lib.rt` has the definition of the same
+-- name here, and its contract says that it computes it. A function that changes the socket gives the new socket
+-- first. Sequence numbers are numbers below 2 ^ 32, and times are microseconds.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, take,
+    drop, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, set
+from Rattle.smoltcp.types use IpAddress, Ipv4, Ipv6, Control, Psh, Syn, Fin, Rst
+from Rattle.smoltcp.types use None as Plain
+from Rattle.smoltcp.specs use TcpRepr
+from Rattle.storage.specs use Ring, Contig, capacity, window, empty, allocated, fresh, enqueue_slice, dequeue_slice,
+    write_unallocated, enqueue_unallocated, dequeue_allocated, add_then_remove_front, data_range, has_data, at
+from Rattle.tcp.types use State, Closed, Listen, SynSent, SynReceived, Established, FinWait1, FinWait2, CloseWait,
+    Closing, LastAck, TimeWait, Timer, Idle, Retransmit, FastRetransmit, ZeroWindowProbe, CloseAt, AckDelayTimer,
+    AckIdle, AckWaiting, AckImmediate, ListenError, ListenInvalidState, ListenUnaddressable, ConnectError,
+    ConnectInvalidState, ConnectUnaddressable, SendError, SendInvalidState, RecvError, RecvInvalidState, Finished,
+    Admit, Stop, Take, PollAt, Now, Time, Ingress
+
+-- ---- Sequence numbers
+
+abbrev pub seq_add : ℕ → ℕ → ℕ
+seq_add a n = (a + n % 4294967296) % 4294967296
+
+abbrev pub seq_sub : ℕ → ℕ → ℕ
+seq_sub a n = (a + 4294967296 - n % 4294967296) % 4294967296
+
+abbrev pub seq_gap : ℕ → ℕ → ℕ
+seq_gap a b = (a + 4294967296 - b) % 4294967296
+
+abbrev pub seq_diff : ℕ → ℕ → ℕ
+seq_diff a b = cond (ltb (seq_gap a b) 2147483648) (seq_gap a b) 0
+
+abbrev pub seq_lt : ℕ → ℕ → Bool
+seq_lt a b = leb 2147483648 (seq_gap a b)
+
+abbrev pub seq_le : ℕ → ℕ → Bool
+seq_le a b = eqb (seq_gap a b) 0 || leb 2147483648 (seq_gap a b)
+
+abbrev pub seq_gt : ℕ → ℕ → Bool
+seq_gt a b = not (eqb (seq_gap a b) 0) && ltb (seq_gap a b) 2147483648
+
+abbrev pub seq_ge : ℕ → ℕ → Bool
+seq_ge a b = ltb (seq_gap a b) 2147483648
+
+abbrev pub seq_max : ℕ → ℕ → ℕ
+seq_max a b = cond (seq_gt a b) a b
+
+abbrev pub seq_min : ℕ → ℕ → ℕ
+seq_min a b = cond (seq_lt a b) a b
+
+-- ---- Numbers
+
+abbrev pub most_time : ℕ
+most_time = 18446744073709551615
+
+abbrev pub later : ℕ → ℕ → ℕ
+later t d = cond (ltb (most_time - d) t) most_time (t + d)
+
+abbrev pub shifted : ℕ → ℕ → ℕ
+shifted n k = cond (ltb 63 k) 0 (n * 2 ^ k % 18446744073709551616)
+
+abbrev pub unshifted : ℕ → ℕ → ℕ
+unshifted n k = cond (ltb 63 k) 0 (n / 2 ^ k)
+
+-- The number of bits of `n`, with `f` steps left.
+abbrev pub bits : ℕ → ℕ → ℕ
+bits n zero = 0
+bits n (suc f) = cond (eqb n 0) 0 (1 + bits (n / 2) f)
+
+abbrev pub win_shift : ℕ → ℕ
+win_shift n = bits n 64 - 16
+
+-- ---- The round-trip time, in milliseconds
+
+pub record Rtte : Type 0 where
+  pub have_measurement : Bool
+  pub srtt : ℕ
+  pub rttvar : ℕ
+  pub rto : ℕ
+  pub timestamp : Option (ℕ × ℕ)
+  pub max_seq_sent : Option ℕ
+  pub rto_count : ℕ
+
+abbrev pub rtte_new : Rtte
+rtte_new = record { have_measurement = false; srtt = 0; rttvar = 0; rto = 1000; timestamp = None;
+                    max_seq_sent = None; rto_count = 0 }
+
+abbrev pub gap : ℕ → ℕ → ℕ
+gap a b = cond (ltb a b) (b - a) (a - b)
+
+abbrev pub clamp_rto : ℕ → ℕ
+clamp_rto r = cond (ltb r 1000) 1000 (cond (ltb 60000 r) 60000 r)
+
+abbrev pub measured : Rtte → ℕ → Rtte
+measured r x =
+  cond r.have_measurement
+    (record r { rttvar = min ((r.rttvar * 3 + gap r.srtt x + 3) / 4) 4294967295;
+                srtt = min ((r.srtt * 7 + x + 7) / 8) 4294967295 })
+    (record r { have_measurement = true; srtt = x; rttvar = x / 2 })
+
+abbrev pub with_rto : Rtte → Rtte
+with_rto r = record r { rto = clamp_rto (r.srtt + max (r.rttvar * 4) 5); rto_count = 0 }
+
+abbrev pub sample : Rtte → ℕ → Rtte
+sample r x = with_rto (measured r x)
+
+abbrev pub newer : Option ℕ → ℕ → Bool
+newer None _ = true
+newer (Some m) seq = seq_gt seq m
+
+abbrev pub stamp : Option (ℕ × ℕ) → ℕ → ℕ → Option (ℕ × ℕ)
+stamp None now seq = Some (now, seq)
+stamp (Some t) _ _ = Some t
+
+abbrev pub on_send : Rtte → ℕ → ℕ → Rtte
+on_send r now seq =
+  cond (newer r.max_seq_sent seq) (record r { max_seq_sent = Some seq; timestamp = stamp r.timestamp now seq }) r
+
+abbrev pub acked_at : Rtte → Option (ℕ × ℕ) → ℕ → ℕ → Rtte
+acked_at r None _ _ = r
+acked_at r (Some t) now seq =
+  cond (seq_ge seq t.1) (record (sample r (gap now t.0 / 1000 % 4294967296)) { timestamp = None }) r
+
+abbrev pub on_ack : Rtte → ℕ → ℕ → Rtte
+on_ack r now seq = acked_at r r.timestamp now seq
+
+abbrev pub on_rto : Rtte → Rtte
+on_rto r =
+  cond (leb 3 (min (r.rto_count + 1) 255))
+    (record r { rto = min (2 * r.rto) 60000; rto_count = 0; have_measurement = false })
+    (record r { rto = min (2 * r.rto) 60000; rto_count = min (r.rto_count + 1) 255 })
+
+abbrev pub on_retransmit : Rtte → Rtte
+on_retransmit r = record r { timestamp = None }
+
+-- ---- Timers
+
+abbrev pub time_of : ℕ → Option ℕ → Option ℕ
+time_of _ None = None
+time_of now (Some i) = Some (later now i)
+
+abbrev pub should_keep_alive : Timer → ℕ → Bool
+should_keep_alive (Idle (Some at)) now = leb at now
+should_keep_alive _ _ = false
+
+abbrev pub should_retransmit : Timer → ℕ → Bool
+should_retransmit (Retransmit at) now = leb at now
+should_retransmit FastRetransmit _ = true
+should_retransmit _ _ = false
+
+abbrev pub should_close : Timer → ℕ → Bool
+should_close (CloseAt at) now = leb at now
+should_close _ _ = false
+
+abbrev pub should_zero_window_probe : Timer → ℕ → Bool
+should_zero_window_probe (ZeroWindowProbe at _) now = leb at now
+should_zero_window_probe _ _ = false
+
+abbrev pub set_keep_alive : Timer → Timer
+set_keep_alive (Idle None) = Idle (Some 0)
+set_keep_alive t = t
+
+abbrev pub rewind_keep_alive : Timer → ℕ → Option ℕ → Timer
+rewind_keep_alive (Idle _) now i = Idle (time_of now i)
+rewind_keep_alive t _ _ = t
+
+abbrev pub set_for_retransmit : Timer → ℕ → ℕ → Timer
+set_for_retransmit (CloseAt at) _ _ = CloseAt at
+set_for_retransmit _ now delay = Retransmit (later now delay)
+
+abbrev pub rewind_zero_window_probe : Timer → ℕ → Timer
+rewind_zero_window_probe (ZeroWindowProbe _ delay) now = ZeroWindowProbe (later now (min (2 * delay) 60000000)) (min (2 * delay) 60000000)
+rewind_zero_window_probe t _ = t
+
+abbrev pub is_idle : Timer → Bool
+is_idle (Idle _) = true
+is_idle _ = false
+
+abbrev pub is_zero_window_probe : Timer → Bool
+is_zero_window_probe (ZeroWindowProbe _ _) = true
+is_zero_window_probe _ = false
+
+abbrev pub is_fast : Timer → Bool
+is_fast FastRetransmit = true
+is_fast _ = false
+
+abbrev pub is_retransmit : Timer → Bool
+is_retransmit (Retransmit _) = true
+is_retransmit FastRetransmit = true
+is_retransmit _ = false
+
+-- ---- Addresses
+
+abbrev pub addr_eq : IpAddress → IpAddress → Bool
+addr_eq (Ipv4 x) (Ipv4 y) = eqb x y
+addr_eq (Ipv6 x) (Ipv6 y) = eqb x y
+addr_eq _ _ = false
+
+abbrev pub unspecified : IpAddress → Bool
+unspecified (Ipv4 x) = eqb x 0
+unspecified (Ipv6 x) = eqb x 0
+
+abbrev pub same_version : IpAddress → IpAddress → Bool
+same_version (Ipv4 _) (Ipv4 _) = true
+same_version (Ipv6 _) (Ipv6 _) = true
+same_version _ _ = false
+
+pub record Tuple : Type 0 where
+  pub local_addr : IpAddress
+  pub local_port : ℕ
+  pub remote_addr : IpAddress
+  pub remote_port : ℕ
+
+pub record Outgoing : Type 0 where
+  pub src_addr : IpAddress
+  pub dst_addr : IpAddress
+  pub hop_limit : ℕ
+  pub repr : TcpRepr
+  pub payload : List ℕ
+
+pub record Acked : Type 0 where
+  pub len : ℕ
+  pub of_fin : Bool
+  pub all : Bool
+
+-- ---- The socket
+
+pub record Sock : Type 0 where
+  pub state : State
+  pub timer : Timer
+  pub rtte : Rtte
+  pub assembler : List Contig
+  pub rx : Ring
+  pub rx_fin_received : Bool
+  pub tx : Ring
+  pub timeout : Option ℕ
+  pub keep_alive : Option ℕ
+  pub hop_limit : Option ℕ
+  pub listen_addr : Option IpAddress
+  pub listen_port : ℕ
+  pub tuple : Option Tuple
+  pub local_seq_no : ℕ
+  pub remote_seq_no : ℕ
+  pub remote_last_seq : ℕ
+  pub remote_last_ack : Option ℕ
+  pub remote_last_win : ℕ
+  pub remote_win_shift : ℕ
+  pub remote_win_len : ℕ
+  pub remote_win_scale : Option ℕ
+  pub remote_has_sack : Bool
+  pub remote_mss : ℕ
+  pub remote_last_ts : Option ℕ
+  pub local_rx_last_seq : Option ℕ
+  pub local_rx_last_ack : Option ℕ
+  pub local_rx_dup_acks : ℕ
+  pub pending_fast_retransmit : Bool
+  pub ack_delay : Option ℕ
+  pub ack_delay_timer : AckDelayTimer
+  pub challenge_ack_timer : ℕ
+  pub nagle : Bool
+
+abbrev pub most_buffer : ℕ
+most_buffer = 1073741824
+
+abbrev pub fresh_sock : List ℕ → List ℕ → Sock
+fresh_sock rx tx = record {
+  state = Closed; timer = Idle None; rtte = rtte_new; assembler = fresh; rx = empty rx; rx_fin_received = false;
+  tx = empty tx; timeout = None; keep_alive = None; hop_limit = None; listen_addr = None; listen_port = 0;
+  tuple = None; local_seq_no = 0; remote_seq_no = 0; remote_last_seq = 0; remote_last_ack = None;
+  remote_last_win = 0; remote_win_shift = win_shift (length rx); remote_win_len = 0; remote_win_scale = None;
+  remote_has_sack = false; remote_mss = 536; remote_last_ts = None; local_rx_last_seq = None;
+  local_rx_last_ack = None; local_rx_dup_acks = 0; pending_fast_retransmit = false; ack_delay = Some 10000;
+  ack_delay_timer = AckIdle; challenge_ack_timer = 0; nagle = true }
+
+abbrev pub new : List ℕ → List ℕ → Option Sock
+new rx tx = cond (ltb most_buffer (length rx) || ltb most_buffer (length tx)) None (Some (fresh_sock rx tx))
+
+abbrev pub reset : Sock → Sock
+reset s = record s {
+  state = Closed; timer = Idle None; rtte = rtte_new; assembler = fresh; tx = empty s.tx.storage;
+  rx = empty s.rx.storage; rx_fin_received = false; listen_addr = None; listen_port = 0; tuple = None;
+  local_seq_no = 0; remote_seq_no = 0; remote_last_seq = 0; remote_last_ack = None; remote_last_win = 0;
+  remote_win_len = 0; remote_win_scale = None; remote_win_shift = win_shift (capacity s.rx); remote_mss = 536;
+  remote_last_ts = None; ack_delay_timer = AckIdle; challenge_ack_timer = 0 }
+
+abbrev pub is_listening : State → Bool
+is_listening Listen = true
+is_listening _ = false
+
+abbrev pub is_open : State → Bool
+is_open Closed = false
+is_open TimeWait = false
+is_open _ = true
+
+abbrev pub is_active : State → Bool
+is_active Closed = false
+is_active TimeWait = false
+is_active Listen = false
+is_active _ = true
+
+abbrev pub may_send : State → Bool
+may_send Established = true
+may_send CloseWait = true
+may_send _ = false
+
+abbrev pub may_recv_in : State → Ring → Bool
+may_recv_in Established _ = true
+may_recv_in FinWait1 _ = true
+may_recv_in FinWait2 _ = true
+may_recv_in _ r = not (eqb r.length 0)
+
+abbrev pub may_recv : Sock → Bool
+may_recv s = may_recv_in s.state s.rx
+
+abbrev pub with_timeout : Sock → Option ℕ → Sock
+with_timeout s d = record s { timeout = d }
+
+abbrev pub with_ack_delay : Sock → Option ℕ → Sock
+with_ack_delay s d = record s { ack_delay = d }
+
+abbrev pub with_nagle : Sock → Bool → Sock
+with_nagle s b = record s { nagle = b }
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub with_keep_alive : Sock → Option ℕ → Sock
+with_keep_alive s i = cond (is_some i) (record s { keep_alive = i; timer = set_keep_alive s.timer }) (record s { keep_alive = i })
+
+abbrev pub with_hop_limit : Sock → Option ℕ → Sock × Bool
+with_hop_limit s None = (record s { hop_limit = None }, true)
+with_hop_limit s (Some h) = cond (eqb h 0) (s, false) (record s { hop_limit = Some h }, true)
+
+abbrev pub same_listen : Option IpAddress → Option IpAddress → Bool
+same_listen None None = true
+same_listen (Some a) (Some b) = addr_eq a b
+same_listen _ _ = false
+
+abbrev pub listen : Sock → Option IpAddress → ℕ → Sock × Result ⊤ ListenError
+listen s addr port =
+  cond (eqb port 0) (s, Err ListenUnaddressable)
+  (cond (is_open s.state)
+     (cond (is_listening s.state && same_listen s.listen_addr addr && eqb s.listen_port port) (s, Ok tt)
+        (s, Err ListenInvalidState))
+     (record (reset s) { listen_addr = addr; listen_port = port; tuple = None; state = Listen }, Ok tt))
+
+abbrev pub local_of : Option IpAddress → Option IpAddress → Option IpAddress
+local_of (Some a) _ = cond (unspecified a) None (Some a)
+local_of None source = source
+
+abbrev pub opened : Sock → IpAddress → ℕ → IpAddress → ℕ → ℕ → Sock × Result ⊤ ConnectError
+opened s remote rport local lport iss =
+  cond (not (same_version local remote)) (s, Err ConnectUnaddressable)
+    (record (reset s) { tuple = Some (record { local_addr = local; local_port = lport; remote_addr = remote;
+                                               remote_port = rport });
+                        state = SynSent; local_seq_no = iss; remote_last_seq = iss }, Ok tt)
+
+abbrev pub opened_from : Sock → IpAddress → ℕ → Option IpAddress → ℕ → ℕ → Sock × Result ⊤ ConnectError
+opened_from s _ _ None _ _ = (s, Err ConnectUnaddressable)
+opened_from s remote rport (Some local) lport iss = opened s remote rport local lport iss
+
+abbrev pub connect : Sock → IpAddress → ℕ → Option IpAddress → ℕ → Option IpAddress → ℕ
+  → Sock × Result ⊤ ConnectError
+connect s remote rport local lport source iss =
+  cond (is_open s.state) (s, Err ConnectInvalidState)
+  (cond (eqb rport 0 || unspecified remote || eqb lport 0) (s, Err ConnectUnaddressable)
+     (opened_from s remote rport (local_of local source) lport iss))
+
+abbrev pub closed_state : State → State
+closed_state Listen = Closed
+closed_state SynSent = Closed
+closed_state SynReceived = FinWait1
+closed_state Established = FinWait1
+closed_state CloseWait = LastAck
+closed_state other = other
+
+abbrev pub close : Sock → Sock
+close s = record s { state = closed_state s.state }
+
+abbrev pub abort : Sock → Sock
+abort s = record s { state = Closed }
+
+abbrev pub queued : Sock → Ring → ℕ → Sock
+queued s tx size =
+  let s1 : Sock = record s { tx = tx; remote_last_ts = cond (eqb s.tx.length 0) None s.remote_last_ts } in
+  cond (eqb s.remote_win_len 0 && is_idle s.timer)
+    (record s1 { timer = ZeroWindowProbe (later 0 (1000 * s.rtte.rto)) (1000 * s.rtte.rto) }) s1
+
+abbrev pub send_slice : Sock → List ℕ → Sock × Result ℕ SendError
+send_slice s d =
+  cond (not (may_send s.state)) (s, Err SendInvalidState)
+    (cond (eqb (enqueue_slice s.tx d).1 0) (record s { tx = (enqueue_slice s.tx d).0 }, Ok 0)
+       (queued s (enqueue_slice s.tx d).0 (enqueue_slice s.tx d).1, Ok (enqueue_slice s.tx d).1))
+
+abbrev pub recv_error : Sock → Option RecvError
+recv_error s = cond (may_recv s) None (Some (cond s.rx_fin_received Finished RecvInvalidState))
+
+abbrev pub recv_from : Sock → List ℕ → Option RecvError → Sock × List ℕ × Result ℕ RecvError
+recv_from s d (Some e) = (s, d, Err e)
+recv_from s d None =
+  (record s { rx = (dequeue_slice s.rx d).0; remote_seq_no = seq_add s.remote_seq_no (dequeue_slice s.rx d).2 },
+   (dequeue_slice s.rx d).1, Ok (dequeue_slice s.rx d).2)
+
+abbrev pub recv_slice : Sock → List ℕ → Sock × List ℕ × Result ℕ RecvError
+recv_slice s d = recv_from s d (recv_error s)
+
+-- ---- Incoming segments
+
+abbrev pub blank : ℕ → ℕ → TcpRepr
+blank sp dp = record { src_port = sp; dst_port = dp; control = Plain; seq_number = 0; ack_number = None;
+                       window_len = 0; window_scale = None; max_seg_size = None; sack_permitted = false;
+                       sack_ranges = None ∷ None ∷ None ∷ []; timestamp = None }
+
+abbrev pub control_eq : Control → Control → Bool
+control_eq Plain Plain = true
+control_eq Psh Psh = true
+control_eq Syn Syn = true
+control_eq Fin Fin = true
+control_eq Rst Rst = true
+control_eq _ _ = false
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero None = 0
+or_zero (Some a) = a
+
+abbrev pub rst_reply : IpAddress → IpAddress → TcpRepr → ℕ → Outgoing
+rst_reply src dst r plen = record {
+  src_addr = dst; dst_addr = src; hop_limit = 64;
+  repr = record (blank r.dst_port r.src_port) {
+    control = Rst; seq_number = or_zero r.ack_number;
+    ack_number = cond (control_eq r.control Syn && not (is_some r.ack_number))
+                   (Some (seq_add r.seq_number (min plen 2147483646 + 1))) None };
+  payload = [] }
+
+abbrev pub scaled_window : Sock → ℕ
+scaled_window s = min (unshifted (window s.rx) s.remote_win_shift) 65535
+
+abbrev pub next_ack : Sock → ℕ
+next_ack s = seq_add s.remote_seq_no s.rx.length
+
+abbrev pub or_else : Option (ℕ × ℕ) → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+or_else (Some x) _ = Some x
+or_else None y = y
+
+abbrev pub holding_at : List Contig → ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+holding_at cs ack last n =
+  elim (data_range cs n) [
+    None ↦ None
+  | Some r ↦ cond (seq_le (seq_add ack r.0) last && seq_ge (seq_add ack r.1) last)
+               (Some (seq_add ack r.0, seq_add ack r.1)) None ]
+
+abbrev pub block_at : List Contig → ℕ → ℕ → Option (ℕ × ℕ)
+block_at cs ack n = elim (data_range cs n) [ None ↦ None | Some r ↦ Some (seq_add ack r.0, seq_add ack r.1) ]
+
+-- The block of the assembler that holds `last`, as sequence numbers after `ack`.
+abbrev pub holding_last : List Contig → ℕ → Option ℕ → Option (ℕ × ℕ)
+holding_last cs ack None = None
+holding_last cs ack (Some last) =
+  or_else (holding_at cs ack last 0)
+    (or_else (holding_at cs ack last 1) (or_else (holding_at cs ack last 2) (holding_at cs ack last 3)))
+
+-- The first block of the assembler, as sequence numbers after `ack`.
+abbrev pub first_block : List Contig → ℕ → Option (ℕ × ℕ)
+first_block cs ack = or_else (block_at cs ack 0) (or_else (block_at cs ack 1) (or_else (block_at cs ack 2) (block_at cs ack 3)))
+
+abbrev pub sack_block : Sock → ℕ → Option (ℕ × ℕ)
+sack_block s ack = or_else (holding_last s.assembler ack s.local_rx_last_seq) (first_block s.assembler ack)
+
+abbrev pub ack_reply : Sock → IpAddress → IpAddress → TcpRepr → Sock × Outgoing
+ack_reply s src dst r =
+  (record s { remote_last_ack = Some (next_ack s); remote_last_win = scaled_window s },
+   record { src_addr = dst; dst_addr = src; hop_limit = 64;
+            repr = record (blank r.dst_port r.src_port) {
+              seq_number = s.remote_last_seq; ack_number = Some (next_ack s); window_len = scaled_window s;
+              sack_ranges = cond s.remote_has_sack (sack_block s (next_ack s) ∷ None ∷ None ∷ [])
+                              (None ∷ None ∷ None ∷ []) };
+            payload = [] })
+
+abbrev pub challenged : Sock → IpAddress → IpAddress → TcpRepr → Sock × Option Outgoing
+challenged s src dst r = ((ack_reply s src dst r).0, Some (ack_reply s src dst r).1)
+
+abbrev pub challenge_ack_reply : Sock → ℕ → IpAddress → IpAddress → TcpRepr → Sock × Option Outgoing
+challenge_ack_reply s now src dst r =
+  cond (ltb now s.challenge_ack_timer) (s, None)
+    (challenged (record s { challenge_ack_timer = later now 1000000 }) src dst r)
+
+abbrev pub listen_addr_ok : Option IpAddress → IpAddress → Bool
+listen_addr_ok None _ = true
+listen_addr_ok (Some a) dst = addr_eq dst a
+
+abbrev pub tuple_ok : Option Tuple → Sock → IpAddress → IpAddress → TcpRepr → Bool
+tuple_ok (Some t) s src dst r =
+  addr_eq dst t.local_addr && eqb r.dst_port t.local_port && addr_eq src t.remote_addr && eqb r.src_port t.remote_port
+tuple_ok None s src dst r = listen_addr_ok s.listen_addr dst && not (eqb r.dst_port 0) && eqb r.dst_port s.listen_port
+
+abbrev pub accepts_in : State → Sock → IpAddress → IpAddress → TcpRepr → Bool
+accepts_in Closed _ _ _ _ = false
+accepts_in Listen s src dst r =
+  cond (is_some r.ack_number || control_eq r.control Rst) false (tuple_ok s.tuple s src dst r)
+accepts_in _ s src dst r = tuple_ok s.tuple s src dst r
+
+-- Whether this socket takes the segment.
+abbrev pub accepts : Sock → IpAddress → IpAddress → TcpRepr → Bool
+accepts s src dst r = accepts_in s.state s src dst r
+
+abbrev pub sent_syn : State → Bool
+sent_syn SynSent = true
+sent_syn SynReceived = true
+sent_syn _ = false
+
+abbrev pub sent_fin : State → Bool
+sent_fin FinWait1 = true
+sent_fin LastAck = true
+sent_fin Closing = true
+sent_fin _ = false
+
+abbrev pub syn_ack : Sock → ℕ
+syn_ack s = seq_add s.local_seq_no 1
+
+abbrev pub stop_with : Sock × Option Outgoing → Sock × Option (Option Outgoing)
+stop_with p = (p.0, Some p.1)
+
+-- The range of acknowledgment numbers that an established connection takes.
+abbrev pub ack_range : Sock → ℕ → IpAddress → IpAddress → TcpRepr → ℕ → Sock × Option (Option Outgoing)
+ack_range s now src dst r a =
+  cond (seq_lt a (cond (sent_syn s.state) (seq_add s.local_seq_no 1) s.local_seq_no)) (s, Some None)
+  (cond (seq_gt a (seq_add s.local_seq_no
+                     (s.tx.length + (cond (sent_syn s.state) 1 0 + cond (sent_fin s.state) 1 0))))
+     (stop_with (challenge_ack_reply s now src dst r)) (s, None))
+
+abbrev pub check_in : Sock → State → Control → Option ℕ → ℕ → IpAddress → IpAddress → TcpRepr → ℕ
+  → Sock × Option (Option Outgoing)
+check_in s SynSent Rst None now src dst r plen = (s, Some None)
+check_in s SynSent Rst (Some a) now src dst r plen = (s, cond (eqb a (syn_ack s)) None (Some None))
+check_in s _ Rst _ now src dst r plen = (s, None)
+check_in s Listen _ None now src dst r plen = (s, None)
+check_in s Listen _ (Some _) now src dst r plen = (s, Some None)
+check_in s SynSent Syn (Some a) now src dst r plen =
+  (s, cond (eqb a (syn_ack s)) None (Some (Some (rst_reply src dst r plen))))
+check_in s SynSent Syn None now src dst r plen = (s, None)
+check_in s SynSent Plain (Some a) now src dst r plen =
+  (s, Some (cond (eqb a (syn_ack s)) None (Some (rst_reply src dst r plen))))
+check_in s SynSent _ _ now src dst r plen = (s, Some None)
+check_in s _ _ None now src dst r plen = (s, Some None)
+check_in s SynReceived _ (Some a) now src dst r plen =
+  (s, cond (eqb a (syn_ack s)) None (Some (Some (rst_reply src dst r plen))))
+check_in s _ _ (Some a) now src dst r plen = ack_range s now src dst r a
+
+-- The first check: the reset and the acknowledgment number. `Some` stops with that reply.
+abbrev pub check_ack : Sock → ℕ → IpAddress → IpAddress → TcpRepr → ℕ → Sock × Option (Option Outgoing)
+check_ack s now src dst r plen = check_in s s.state r.control r.ack_number now src dst r plen
+
+abbrev pub window_end_of : Option ℕ → Sock → ℕ
+window_end_of None s = next_ack s
+window_end_of (Some l) s = seq_add l (shifted s.remote_last_win s.remote_win_shift)
+
+abbrev pub window_end : Sock → ℕ
+window_end s = window_end_of s.remote_last_ack s
+
+-- Whether the segment from `ss` to `se` is in the window from `ws` to `we`.
+abbrev pub in_window : ℕ → ℕ → ℕ → ℕ → Bool
+in_window ws we ss se =
+  cond (eqb ss se && eqb se (seq_sub ws 1)) false
+  (cond (eqb ss se && eqb ws we) (eqb ws ss)
+  (cond (eqb ss se) (seq_le ws ss && seq_lt ss we)
+  (cond (eqb ws we) false
+     ((seq_le ws ss && seq_lt ss we) || (seq_lt ws se && seq_le se we)))))
+
+abbrev pub plain_or_fin : Control → Bool
+plain_or_fin Plain = true
+plain_or_fin Psh = true
+plain_or_fin Fin = true
+plain_or_fin _ = false
+
+abbrev pub is_time_wait : State → Bool
+is_time_wait TimeWait = true
+is_time_wait _ = false
+
+abbrev pub refused : Sock → ℕ → IpAddress → IpAddress → TcpRepr → ℕ → Sock × Admit Outgoing
+refused s now src dst r plen =
+  cond (ltb 0 plen && plain_or_fin r.control) ((ack_reply s src dst r).0, Stop (Some (ack_reply s src dst r).1))
+    ((challenge_ack_reply s now src dst r).0, Stop (challenge_ack_reply s now src dst r).1)
+
+abbrev pub overlap_start : Sock → TcpRepr → ℕ
+overlap_start s r = seq_max (next_ack s) r.seq_number
+
+abbrev pub take_start : Sock → TcpRepr → ℕ → ℕ
+take_start s r plen = min (seq_diff (overlap_start s r) r.seq_number) plen
+
+abbrev pub admit_open : Sock → ℕ → IpAddress → IpAddress → TcpRepr → ℕ → Sock × Admit Outgoing
+admit_open s now src dst r plen =
+  cond (in_window (next_ack s) (window_end s) r.seq_number (seq_add r.seq_number plen))
+    (record s { local_rx_last_seq = Some r.seq_number },
+     Take (take_start s r plen)
+          (min (seq_diff (seq_min (window_end s) (seq_add r.seq_number plen)) (overlap_start s r))
+               (plen - take_start s r plen))
+          (seq_diff (overlap_start s r) (next_ack s)))
+  (cond (control_eq r.control Rst) (s, Stop None)
+     (refused (cond (is_time_wait s.state) (record s { timer = CloseAt (later now 10000000) }) s) now src dst r plen))
+
+abbrev pub admit_in : State → Sock → ℕ → IpAddress → IpAddress → TcpRepr → ℕ → Sock × Admit Outgoing
+admit_in Listen s now src dst r plen = (s, Take 0 0 0)
+admit_in SynSent s now src dst r plen = (s, Take 0 0 0)
+admit_in _ s now src dst r plen = admit_open s now src dst r plen
+
+-- The second check: whether the segment is in the window, and which part of its payload to take.
+abbrev pub admit : Sock → ℕ → IpAddress → IpAddress → TcpRepr → ℕ → Sock × Admit Outgoing
+admit s now src dst r plen = admit_in s.state s now src dst r plen
+
+abbrev pub no_ack : Acked
+no_ack = record { len = 0; of_fin = false; all = false }
+
+abbrev pub fin_part : Sock → ℕ → Bool → Acked
+fin_part s len all =
+  cond (sent_fin s.state && eqb (s.tx.length + 1) len) (record { len = len - 1; of_fin = true; all = all })
+    (record { len = len; of_fin = false; all = all })
+
+abbrev pub tx_start : Sock → ℕ
+tx_start s = seq_add s.local_seq_no (cond (sent_syn s.state) 1 0)
+
+abbrev pub acked_by : Sock → Option ℕ → Acked
+acked_by s None = no_ack
+acked_by s (Some a) =
+  cond (seq_ge a (tx_start s)) (fin_part s (seq_diff a (tx_start s)) (seq_le s.remote_last_seq a)) no_ack
+
+-- What the acknowledgment number covers.
+abbrev pub acked : Sock → TcpRepr → Acked
+acked s r = cond (control_eq r.control Rst) no_ack (acked_by s r.ack_number)
+
+abbrev pub take_mss_of : Sock → Option ℕ → Sock
+take_mss_of s None = s
+take_mss_of s (Some m) = cond (eqb m 0) s (record s { remote_mss = cond (ltb m 48) 48 m })
+
+abbrev pub take_mss : Sock → TcpRepr → Sock
+take_mss s r = take_mss_of s r.max_seg_size
+
+abbrev pub take_options : Sock → TcpRepr → Sock
+take_options s r = record s { remote_has_sack = r.sack_permitted; remote_win_scale = r.window_scale;
+                              remote_win_shift = cond (is_some r.window_scale) s.remote_win_shift 0 }
+
+abbrev pub fin_received : Sock → Sock
+fin_received s = record s { remote_seq_no = seq_add s.remote_seq_no 1; rx_fin_received = true }
+
+abbrev pub closing_at : ℕ → Timer
+closing_at now = CloseAt (later now 10000000)
+
+abbrev pub trans : Sock → State → Control → ℕ → ℕ → IpAddress → IpAddress → TcpRepr → Acked
+  → Sock × Option (Option Outgoing)
+trans s Listen Rst now iss src dst r a = (s, Some None)
+trans s SynReceived Rst now iss src dst r a =
+  (cond (eqb s.listen_port 0) (record s { state = Closed; tuple = None }) (record s { tuple = None; state = Listen }),
+   Some None)
+trans s _ Rst now iss src dst r a = (record s { state = Closed; tuple = None }, Some None)
+trans s Listen Syn now iss src dst r a =
+  (record (take_options (record (take_mss s r) {
+       tuple = Some (record { local_addr = dst; local_port = r.dst_port; remote_addr = src;
+                              remote_port = r.src_port });
+       local_seq_no = iss; remote_seq_no = seq_add r.seq_number 1; remote_last_seq = iss }) r) {
+     state = SynReceived; timer = Idle (time_of now s.keep_alive) }, None)
+trans s SynReceived Plain now iss src dst r a = (record s { state = Established }, None)
+trans s SynReceived Fin now iss src dst r a = (record (fin_received s) { state = CloseWait }, None)
+trans s SynSent Syn now iss src dst r a =
+  (record (take_options (record (take_mss s r) {
+       remote_seq_no = seq_add r.seq_number 1; remote_last_seq = seq_add s.local_seq_no 1;
+       remote_last_ack = Some r.seq_number }) r) {
+     state = cond (is_some r.ack_number) Established SynReceived }, None)
+trans s Established Plain now iss src dst r a = (s, None)
+trans s Established Fin now iss src dst r a = (record (fin_received s) { state = CloseWait }, None)
+trans s FinWait1 Plain now iss src dst r a = (cond a.of_fin (record s { state = FinWait2 }) s, None)
+trans s FinWait1 Fin now iss src dst r a =
+  (cond a.of_fin (record (fin_received s) { state = TimeWait; timer = closing_at now })
+     (record (fin_received s) { state = Closing }), None)
+trans s FinWait2 Plain now iss src dst r a = (s, None)
+trans s FinWait2 Fin now iss src dst r a =
+  (record (fin_received s) { state = TimeWait; timer = closing_at now }, None)
+trans s Closing Plain now iss src dst r a =
+  (cond a.of_fin (record s { state = TimeWait; timer = closing_at now }) s, None)
+trans s CloseWait Plain now iss src dst r a = (s, None)
+trans s LastAck Plain now iss src dst r a =
+  cond a.of_fin (record s { state = Closed; tuple = None }, None)
+    (cond (eqb a.len 0) (stop_with (challenge_ack_reply s now src dst r)) (s, None))
+trans s _ _ now iss src dst r a = (s, Some None)
+
+-- The change of state. `Some` stops with that reply.
+abbrev pub transition : Sock → ℕ → ℕ → IpAddress → IpAddress → TcpRepr → Control → Acked
+  → Sock × Option (Option Outgoing)
+transition s now iss src dst r c a = trans s s.state c now iss src dst r a
+
+abbrev pub scale_of : Control → Option ℕ → ℕ
+scale_of Syn _ = 0
+scale_of _ None = 0
+scale_of _ (Some k) = k
+
+abbrev pub new_win : Sock → TcpRepr → ℕ
+new_win s r = shifted r.window_len (scale_of r.control s.remote_win_scale)
+
+abbrev pub dup_of : Option ℕ → ℕ → ℕ → ℕ → Bool → Bool
+dup_of None _ _ _ _ = false
+dup_of (Some last) plen x rls upd = eqb plen 0 && eqb last x && seq_lt x rls && not upd
+
+abbrev pub dup_count : ℕ → ℕ
+dup_count d = cond (eqb d 255) 255 (d + 1)
+
+abbrev pub counted : Sock → ℕ → ℕ → Bool → ℕ → Sock
+counted s now x dup _ =
+  cond dup
+    (record s { local_rx_dup_acks = dup_count s.local_rx_dup_acks;
+                timer = cond (eqb (dup_count s.local_rx_dup_acks) 3) FastRetransmit s.timer })
+    (record s { local_rx_dup_acks = 0; local_rx_last_ack = Some x; rtte = on_ack s.rtte now x })
+
+abbrev pub moved_to : Sock → ℕ → Sock
+moved_to s x = record s { local_seq_no = x; remote_last_seq = cond (seq_lt s.remote_last_seq x) x s.remote_last_seq }
+
+abbrev pub acks : Sock → Option ℕ → ℕ → ℕ → Bool → Sock
+acks s None now plen upd = s
+acks s (Some x) now plen upd =
+  moved_to (counted s now x (dup_of s.local_rx_last_ack plen x s.remote_last_seq upd) plen) x
+
+abbrev pub retimed : Timer → ℕ → Acked → ℕ → Option ℕ → Timer
+retimed (Retransmit at) now a rto ka =
+  cond a.all (Idle (time_of now ka)) (cond (ltb 0 a.len) (set_for_retransmit (Retransmit at) now rto) (Retransmit at))
+retimed FastRetransmit now a rto ka =
+  cond a.all (Idle (time_of now ka)) (cond (ltb 0 a.len) (set_for_retransmit FastRetransmit now rto) FastRetransmit)
+retimed (Idle _) now a rto ka = Idle (time_of now ka)
+retimed t _ _ _ _ = t
+
+abbrev pub probed : Sock → Timer → ℕ → Acked → ℕ → Timer
+probed s t now a rto =
+  cond (eqb s.remote_win_len 0 && not (eqb s.tx.length 0) && (is_idle t || ltb 0 a.len))
+    (ZeroWindowProbe (later now rto) rto) t
+
+abbrev pub unprobed : Sock → Timer → ℕ → Timer
+unprobed s t now = cond (not (eqb s.remote_win_len 0) && is_zero_window_probe t) (Idle (time_of now s.keep_alive)) t
+
+abbrev pub timers : Sock → ℕ → Acked → Sock
+timers s now a =
+  record s { timer = unprobed s (probed s (retimed s.timer now a (1000 * s.rtte.rto) s.keep_alive) now a (1000 * s.rtte.rto)) now }
+
+abbrev pub windowed : Sock → ℕ → TcpRepr → Acked → Sock
+windowed s now r a =
+  record s { remote_last_ts = Some now; remote_win_len = new_win s r;
+             tx = cond (ltb 0 a.len) (dequeue_allocated s.tx a.len) s.tx }
+
+-- The window, the acknowledgment and the timers, after the change of state.
+abbrev pub take_ack : Sock → ℕ → TcpRepr → ℕ → Acked → Sock
+take_ack s now r plen a =
+  timers (acks (windowed s now r a) r.ack_number now plen (not (eqb (new_win s r) s.remote_win_len))) now a
+
+abbrev pub ack_due : Option ℕ → Sock → Bool
+ack_due None _ = false
+ack_due (Some l) s = seq_lt l (next_ack s)
+
+abbrev pub ack_to_transmit : Sock → Bool
+ack_to_transmit s = ack_due s.remote_last_ack s
+
+abbrev pub ack_now : Option ℕ → Sock → Bool
+ack_now None _ = false
+ack_now (Some l) s = seq_lt (seq_add l s.remote_mss) (next_ack s)
+
+abbrev pub immediate_ack_to_transmit : Sock → Bool
+immediate_ack_to_transmit s = ack_now s.remote_last_ack s
+
+abbrev pub next_delay : Sock → AckDelayTimer → ℕ → ℕ → AckDelayTimer
+next_delay s AckIdle d now = AckWaiting (later now d)
+next_delay s (AckWaiting t) d now = cond (immediate_ack_to_transmit s) AckImmediate (AckWaiting t)
+next_delay s AckImmediate _ _ = AckImmediate
+
+abbrev pub delay_timer : Sock → Option ℕ → ℕ → AckDelayTimer
+delay_timer s None now = s.ack_delay_timer
+delay_timer s (Some d) now = cond (ack_to_transmit s) (next_delay s s.ack_delay_timer d now) s.ack_delay_timer
+
+abbrev pub enqueued : Ring → ℕ → Ring
+enqueued rx c = cond (eqb c 0) rx (enqueue_unallocated rx c)
+
+abbrev pub delayed : Sock → ℕ → Sock
+delayed s now = record s { ack_delay_timer = delay_timer s s.ack_delay now }
+
+abbrev pub replied : Sock → Bool → IpAddress → IpAddress → TcpRepr → Sock × Option Outgoing
+replied s was_empty src dst r =
+  cond (has_data (at s.assembler 0) || not was_empty) ((ack_reply s src dst r).0, Some (ack_reply s src dst r).1)
+    (s, None)
+
+abbrev pub data_with : Sock → List Contig → Option ℕ → ℕ → IpAddress → IpAddress → TcpRepr → List ℕ → ℕ
+  → Sock × Option Outgoing
+data_with s asm None now src dst r part off = (record s { assembler = asm }, None)
+data_with s asm (Some c) now src dst r part off =
+  replied (delayed (record s { assembler = asm; rx = enqueued (write_unallocated s.rx off part).0 c }) now)
+    (not (has_data (at s.assembler 0))) src dst r
+
+-- The payload goes into the receive buffer, through the assembler.
+abbrev pub take_data : Sock → ℕ → IpAddress → IpAddress → TcpRepr → List ℕ → ℕ → ℕ → ℕ → Sock × Option Outgoing
+take_data s now src dst r p start len off =
+  cond (eqb len 0) (s, None)
+    (data_with s (add_then_remove_front s.assembler off len).0 (add_then_remove_front s.assembler off len).1 now
+       src dst r (drop start (take (start + len) p)) off)
+
+abbrev pub quash : Control → Control
+quash Psh = Plain
+quash c = c
+
+abbrev pub fin_held : Control → ℕ → ℕ → Control
+fin_held c ws seq = cond (control_eq c Fin && seq_lt ws seq) Plain c
+
+abbrev pub after_trans : Sock × Option (Option Outgoing) → ℕ → IpAddress → IpAddress → TcpRepr → List ℕ → Acked
+  → ℕ → ℕ → ℕ → Sock × Option Outgoing
+after_trans t now src dst r p a start len off =
+  elim t.1 [ Some reply ↦ (t.0, reply)
+           | None ↦ take_data (take_ack t.0 now r (length p) a) now src dst r p start len off ]
+
+abbrev pub after_admit : Sock → Admit Outgoing → ℕ → ℕ → ℕ → IpAddress → IpAddress → TcpRepr → List ℕ → Sock × Option Outgoing
+after_admit s (Stop reply) ws now iss src dst r p = (s, reply)
+after_admit s (Take start len off) ws now iss src dst r p =
+  after_trans (transition s now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s r))
+    now src dst r p (acked s r) start len off
+
+abbrev pub after_check : Sock × Option (Option Outgoing) → ℕ → ℕ → IpAddress → IpAddress → TcpRepr → List ℕ
+  → Sock × Option Outgoing
+after_check c now iss src dst r p =
+  elim c.1 [ Some reply ↦ (c.0, reply)
+           | None ↦ after_admit (admit c.0 now src dst r (length p)).0 (admit c.0 now src dst r (length p)).1
+                      (next_ack c.0) now iss src dst r p ]
+
+-- A segment that `accepts` said is for this socket: the socket after it, and the reply, if there is one.
+abbrev pub process : Sock → ℕ → ℕ → IpAddress → IpAddress → TcpRepr → List ℕ → Sock × Option Outgoing
+process s now iss src dst r p = after_check (check_ack s now src dst r (length p)) now iss src dst r p
+
+-- ---- Outgoing segments
+
+abbrev pub earlier : PollAt → PollAt → PollAt
+earlier Now _ = Now
+earlier _ Now = Now
+earlier (Time x) (Time y) = Time (min x y)
+earlier (Time x) Ingress = Time x
+earlier Ingress other = other
+
+abbrev pub timer_poll_at : Timer → PollAt
+timer_poll_at (Idle (Some at)) = Time at
+timer_poll_at (Idle None) = Ingress
+timer_poll_at (ZeroWindowProbe at _) = Time at
+timer_poll_at (Retransmit at) = Time at
+timer_poll_at FastRetransmit = Now
+timer_poll_at (CloseAt at) = Time at
+
+abbrev pub header_of : IpAddress → ℕ
+header_of (Ipv4 _) = 20
+header_of (Ipv6 _) = 40
+
+abbrev pub ip_header_len : Option Tuple → ℕ
+ip_header_len None = 20
+ip_header_len (Some t) = header_of t.local_addr
+
+abbrev pub control_len : Control → ℕ
+control_len Syn = 1
+control_len Fin = 1
+control_len _ = 0
+
+abbrev pub empty_control : Control → Bool
+empty_control Plain = true
+empty_control Psh = true
+empty_control _ = false
+
+abbrev pub repr_is_empty : Control → ℕ → Bool
+repr_is_empty c n = eqb n 0 && empty_control c
+
+abbrev pub wants_fin : State → Bool
+wants_fin FinWait1 = true
+wants_fin Closing = true
+wants_fin LastAck = true
+wants_fin _ = false
+
+abbrev pub sends_data : State → Bool
+sends_data Established = true
+sends_data FinWait1 = true
+sends_data Closing = true
+sends_data CloseWait = true
+sends_data LastAck = true
+sends_data _ = false
+
+abbrev pub may_update_window : State → Bool
+may_update_window SynSent = true
+may_update_window SynReceived = true
+may_update_window Established = true
+may_update_window FinWait1 = true
+may_update_window FinWait2 = true
+may_update_window _ = false
+
+abbrev pub is_closed : State → Bool
+is_closed Closed = true
+is_closed _ = false
+
+abbrev pub segment : ℕ → ℕ → ℕ → ℕ → ℕ → TcpRepr
+segment sp dp seq ack win = record (blank sp dp) { seq_number = seq; ack_number = Some ack; window_len = win }
+
+abbrev pub timed_out_by : Option ℕ → Option ℕ → ℕ → Bool
+timed_out_by (Some last) (Some t) now = leb (later last t) now
+timed_out_by _ _ _ = false
+
+abbrev pub timed_out : Sock → ℕ → Bool
+timed_out s now = timed_out_by s.remote_last_ts s.timeout now
+
+abbrev pub effective_mss : Sock → ℕ → ℕ
+effective_mss s ip_mtu = min (ip_mtu - ip_header_len s.tuple - 20) s.remote_mss
+
+abbrev pub max_send : Sock → ℕ
+max_send s =
+  cond (seq_ge (seq_add s.local_seq_no (min s.remote_win_len s.tx.length)) s.remote_last_seq)
+    (seq_diff (seq_add s.local_seq_no (min s.remote_win_len s.tx.length)) s.remote_last_seq) 0
+
+abbrev pub in_flight : Sock → Bool
+in_flight s = not (eqb s.remote_last_seq s.local_seq_no)
+
+abbrev pub seq_to_transmit : Sock → ℕ → Bool
+seq_to_transmit s ip_mtu =
+  (s.pending_fast_retransmit && not (eqb s.tx.length 0))
+  || (sent_syn s.state && not (in_flight s))
+  || (not (eqb (max_send s) 0)
+        && not (s.nagle && in_flight s && ltb (max_send s) (effective_mss s ip_mtu) && not (wants_fin s.state)))
+  || (wants_fin s.state && eqb s.remote_last_seq (seq_add s.local_seq_no s.tx.length))
+
+abbrev pub expired_at : AckDelayTimer → ℕ → Bool
+expired_at AckIdle _ = true
+expired_at (AckWaiting t) now = leb t now
+expired_at AckImmediate _ = true
+
+abbrev pub delayed_ack_expired : Sock → ℕ → Bool
+delayed_ack_expired s now = expired_at s.ack_delay_timer now
+
+abbrev pub last_window_of : Option ℕ → Sock → Option ℕ
+last_window_of None _ = None
+last_window_of (Some last) s =
+  Some (min (unshifted (seq_diff (seq_add last (shifted s.remote_last_win s.remote_win_shift)) (next_ack s))
+                       s.remote_win_shift) 65535)
+
+abbrev pub last_scaled_window : Sock → Option ℕ
+last_scaled_window s = last_window_of s.remote_last_ack s
+
+abbrev pub grown : ℕ → Option ℕ → Bool
+grown _ None = false
+grown w (Some last) = ltb 0 w && leb last (w / 2)
+
+abbrev pub window_to_update : Sock → Bool
+window_to_update s = may_update_window s.state && grown (scaled_window s) (last_scaled_window s)
+
+abbrev pub wants_to_send : Sock → ℕ → ℕ → Bool
+wants_to_send s now ip_mtu =
+  seq_to_transmit s ip_mtu || (ack_to_transmit s && delayed_ack_expired s now) || window_to_update s
+  || is_closed s.state || should_keep_alive s.timer now || should_zero_window_probe s.timer now
+
+abbrev pub stamped : Sock → ℕ → Sock
+stamped s now = record s { remote_last_ts = cond (is_some s.remote_last_ts) s.remote_last_ts (Some now) }
+
+abbrev pub retransmitting : Sock → ℕ → Sock
+retransmitting s now =
+  record (cond (is_retransmit s.timer && not (is_fast s.timer))
+            (record s { remote_last_seq = s.local_seq_no; rtte = on_rto s.rtte })
+            (record s { pending_fast_retransmit = true })) {
+    timer = Idle (time_of now s.keep_alive);
+    rtte = on_retransmit (cond (is_retransmit s.timer && not (is_fast s.timer)) (on_rto s.rtte) s.rtte) }
+
+abbrev pub expired : Sock → ℕ → Sock
+expired s now =
+  cond (timed_out s now) (record s { state = Closed })
+    (cond (should_retransmit s.timer now) (retransmitting s now) s)
+
+-- The timeout and the retransmission timer, before `dispatch` decides.
+abbrev pub expire : Sock → ℕ → Sock
+expire s now = expired (stamped s now) now
+
+abbrev pub is_syn_sent : State → Bool
+is_syn_sent SynSent = true
+is_syn_sent _ = false
+
+abbrev pub syn_segment : Sock → TcpRepr → TcpRepr
+syn_segment s r =
+  cond (is_syn_sent s.state)
+    (record r { control = Syn; seq_number = s.local_seq_no; window_len = min (window s.rx) 65535;
+                ack_number = None; window_scale = Some s.remote_win_shift; sack_permitted = true })
+    (record r { control = Syn; seq_number = s.local_seq_no; window_len = min (window s.rx) 65535;
+                sack_permitted = s.remote_has_sack;
+                window_scale = cond (is_some s.remote_win_scale) (Some s.remote_win_shift) None })
+
+abbrev pub win_limit : Sock → ℕ
+win_limit s =
+  cond (seq_ge (seq_add s.local_seq_no s.remote_win_len) s.remote_last_seq)
+    (seq_diff (seq_add s.local_seq_no s.remote_win_len) s.remote_last_seq) 0
+
+abbrev pub probing : Sock → ℕ → Bool
+probing s now = eqb (win_limit s) 0 && should_zero_window_probe s.timer now
+
+-- The data of a segment: the start in the send buffer, how many bytes, and whether it probes a zero window.
+abbrev pub data_part : Sock → ℕ → ℕ → TcpRepr → Sock × TcpRepr × ℕ × ℕ × Bool
+data_part s now ip_mtu r =
+  cond s.pending_fast_retransmit
+    (record s { pending_fast_retransmit = false }, record r { seq_number = s.local_seq_no }, 0,
+     min (effective_mss s ip_mtu) s.tx.length, false)
+    (s, r, seq_diff s.remote_last_seq s.local_seq_no,
+     min (cond (probing s now) 1 (win_limit s)) (effective_mss s ip_mtu), probing s now)
+
+abbrev pub data_flag : Sock → TcpRepr → ℕ → ℕ → TcpRepr
+data_flag s r off n =
+  cond (eqb (off + n) s.tx.length)
+    (cond (wants_fin s.state) (record r { control = Fin }) (cond (ltb 0 n) (record r { control = Psh }) r)) r
+
+abbrev pub seg_len : TcpRepr → ℕ → ℕ
+seg_len r n = n + control_len r.control
+
+abbrev pub sent_data : Sock → ℕ → TcpRepr → ℕ → Sock
+sent_data s now r n =
+  let s1 : Sock = record s { remote_last_seq = seq_max s.remote_last_seq (seq_add r.seq_number (seg_len r n));
+                             remote_last_ack = r.ack_number; remote_last_win = r.window_len } in
+  let s2 : Sock = cond (ltb 0 (seg_len r n))
+                    (let s3 : Sock = record s1 { rtte = on_send s1.rtte now (seq_add r.seq_number (seg_len r n)) } in
+                     cond (is_retransmit s3.timer) s3
+                       (record s3 { timer = set_for_retransmit s3.timer now (1000 * s3.rtte.rto) })) s1 in
+  cond (is_closed s2.state) (record s2 { tuple = None }) s2
+
+-- What is left after the segment went out.
+abbrev pub sent : Sock → ℕ → TcpRepr → ℕ → Bool → Bool → Sock
+sent s now r n probe ka =
+  let s1 : Sock = record s { timer = rewind_keep_alive s.timer now s.keep_alive; ack_delay_timer = AckIdle } in
+  cond probe (record s1 { timer = rewind_zero_window_probe s1.timer now })
+    (cond ka s1 (sent_data s1 now r n))
+
+abbrev pub data_body : Sock × TcpRepr × ℕ × ℕ × Bool → Sock × TcpRepr × List ℕ × Bool
+data_body d =
+  (d.0, data_flag d.0 d.1 d.2 (length (allocated d.0.tx d.2 d.3)), allocated d.0.tx d.2 d.3, d.4)
+
+-- The flags and the payload that the state gives, and whether the segment probes a zero window.
+abbrev pub body : Sock → ℕ → ℕ → TcpRepr → Sock × TcpRepr × List ℕ × Bool
+body s now ip_mtu r =
+  cond (is_closed s.state) (s, record r { control = Rst }, [], false)
+  (cond (sent_syn s.state) (s, syn_segment s r, [], false)
+  (cond (sends_data s.state) (data_body (data_part s now ip_mtu r)) (s, r, [], false)))
+
+abbrev pub is_keep_alive : Sock → ℕ → TcpRepr → List ℕ → Bool
+is_keep_alive s now r p = should_keep_alive s.timer now && repr_is_empty r.control (length p)
+
+abbrev pub alive : Sock → ℕ → TcpRepr → List ℕ → TcpRepr
+alive s now r p = cond (is_keep_alive s now r p) (record r { seq_number = seq_sub r.seq_number 1 }) r
+
+abbrev pub alive_payload : Sock → ℕ → TcpRepr → List ℕ → List ℕ
+alive_payload s now r p = cond (is_keep_alive s now r p) (0 ∷ []) p
+
+abbrev pub with_mss : Sock → ℕ → TcpRepr → TcpRepr
+with_mss s ip_mtu r =
+  cond (control_eq r.control Syn) (record r { max_seg_size = Some ((ip_mtu - ip_header_len s.tuple - 20) % 65536) }) r
+
+abbrev pub hop_of : Option ℕ → ℕ
+hop_of None = 64
+hop_of (Some h) = h
+
+abbrev pub emitted : Sock → Tuple → ℕ → TcpRepr → List ℕ → Bool → Bool → Bool → Sock × Option Outgoing
+emitted s t now r p probe ka can =
+  cond (not can) (s, None)
+    (sent s now r (length p) probe ka,
+     Some (record { src_addr = t.local_addr; dst_addr = t.remote_addr; hop_limit = hop_of s.hop_limit; repr = r;
+                    payload = p }))
+
+abbrev pub built : Sock × TcpRepr × List ℕ × Bool → Tuple → ℕ → ℕ → Bool → Sock × Option Outgoing
+built b t now ip_mtu can =
+  emitted b.0 t now (with_mss b.0 ip_mtu (alive b.0 now b.1 b.2)) (alive_payload b.0 now b.1 b.2) b.3
+    (is_keep_alive b.0 now b.1 b.2) can
+
+abbrev pub dispatch_on : Sock → Tuple → ℕ → ℕ → Bool → Sock × Option Outgoing
+dispatch_on s t now ip_mtu can =
+  cond (not (wants_to_send s now ip_mtu)) (cond (should_close s.timer now) (reset s) s, None)
+    (built (body s now ip_mtu (segment t.local_port t.remote_port s.remote_last_seq (next_ack s) (scaled_window s)))
+       t now ip_mtu can)
+
+abbrev pub dispatch_to : Sock → Option Tuple → ℕ → ℕ → Bool → Bool → Sock × Option Outgoing
+dispatch_to s None now ip_mtu has can = (s, None)
+dispatch_to s (Some t) now ip_mtu has can = cond (not has) (reset s, None) (dispatch_on (expire s now) t now ip_mtu can)
+
+-- The first half of `dispatch`.
+abbrev pub prepared : Sock → Option Tuple → ℕ → Bool → Sock × Option Tuple
+prepared s None now has = (s, None)
+prepared s (Some t) now has = cond (not has) (reset s, None) (expire s now, Some t)
+
+-- The segment to send now, if there is one, and the socket after it.
+abbrev pub dispatch : Sock → ℕ → ℕ → Bool → Bool → Sock × Option Outgoing
+dispatch s now ip_mtu has can = dispatch_to s s.tuple now ip_mtu has can
+
+abbrev pub delayed_poll : Sock → PollAt
+delayed_poll s =
+  cond (not (ack_to_transmit s)) Ingress
+    (elim s.ack_delay_timer [ AckIdle ↦ Now | AckWaiting t ↦ Time t | AckImmediate ↦ Now ])
+
+abbrev pub timeout_poll : Option ℕ → Option ℕ → PollAt
+timeout_poll (Some last) (Some t) = Time (later last t)
+timeout_poll _ _ = Ingress
+
+-- When to call `dispatch` next.
+abbrev pub poll_at : Sock → ℕ → ℕ → PollAt
+poll_at s now ip_mtu =
+  cond (not (is_some s.tuple)) Ingress
+  (cond (not (is_some s.remote_last_ts) || is_closed s.state || seq_to_transmit s ip_mtu || window_to_update s) Now
+     (earlier (earlier (timer_poll_at s.timer) (timeout_poll s.remote_last_ts s.timeout)) (delayed_poll s)))
+
+-- ---- What the proofs claim
+
+-- The arcs of the state diagram of RFC 9293 (its figure 5, and section 3.10.7.4 for SYN-RECEIVED on a FIN and for
+-- FIN-WAIT-1 on a FIN that acknowledges ours), staying in a state, a reset or an abort to CLOSED from any state, and
+-- SYN-RECEIVED back to LISTEN on a reset of a connection that a passive OPEN began (section 3.10.7.4, first step).
+abbrev pub rfc_step : State → State → Bool
+rfc_step _ Closed = true
+rfc_step Closed Listen = true
+rfc_step Closed SynSent = true
+rfc_step Listen Listen = true
+rfc_step Listen SynReceived = true
+rfc_step SynSent SynSent = true
+rfc_step SynSent SynReceived = true
+rfc_step SynSent Established = true
+rfc_step SynReceived SynReceived = true
+rfc_step SynReceived Listen = true
+rfc_step SynReceived Established = true
+rfc_step SynReceived FinWait1 = true
+rfc_step SynReceived CloseWait = true
+rfc_step Established Established = true
+rfc_step Established FinWait1 = true
+rfc_step Established CloseWait = true
+rfc_step FinWait1 FinWait1 = true
+rfc_step FinWait1 FinWait2 = true
+rfc_step FinWait1 Closing = true
+rfc_step FinWait1 TimeWait = true
+rfc_step FinWait2 FinWait2 = true
+rfc_step FinWait2 TimeWait = true
+rfc_step CloseWait CloseWait = true
+rfc_step CloseWait LastAck = true
+rfc_step Closing Closing = true
+rfc_step Closing TimeWait = true
+rfc_step LastAck LastAck = true
+rfc_step TimeWait TimeWait = true
+rfc_step _ _ = false

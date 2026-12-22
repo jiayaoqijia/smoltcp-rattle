@@ -1,0 +1,25 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.icmp.crate.given use message-given, impl-Socket-recv_slice-given
+from Rattle.storage.specs use copy
+from RattleGenerated.Prelude use length, take, ◌++◌, ◌≡◌, ◌≤◌, ◌-◌, ℕ
+from native.List use replicate
+
+abbrev pub message {𝓁} : message-given {𝓁, _}
+message = record {
+  loop-k = λ now. (now.m ≡ replicate now.k 0) × (now.k ≤ 8);
+  loop-k-measure = λ now. 8 - now.k;
+  loop-j = λ now. (now.m ≡ replicate 8 0 ++ take now.j now.data.now) × (now.j ≤ length now.data.now);
+  loop-j-measure = λ now. length now.data - now.j;
+}
+
+abbrev pub impl-Socket-recv_slice {𝓁} : impl-Socket-recv_slice-given {𝓁, _}
+impl-Socket-recv_slice = record {
+  loop-k = λ now. (now.data.old ≡ copy now.args.data.old 0 now.bytes 0 now.k) × (now.k ≤ length now.bytes)
+                  × (length now.bytes ≤ length now.args.data.old);
+  loop-k-measure = λ now. length now.bytes - now.k;
+}

@@ -1,0 +1,488 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The wire formats of smoltcp 0.14.0: what each parser reads from a packet, and what each emitter writes. A packet
+-- is a list of bytes. Numbers on the wire are big-endian.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, set, replicate
+from RattleGenerated.Prelude use drop
+from Rattle.core.specs.Numbers.Simd use u8, u32, map, zip_with
+from Rattle.smoltcp.types use Error, Exhausted, Malformed, Ipv4, Ipv6, IpAddress, Control, Psh, Syn, Fin, Rst
+from Rattle.smoltcp.types use None as Plain
+
+-- ---- Bytes
+
+abbrev pub be16 : List ℕ → ℕ → ℕ
+be16 m a = 256 * get_or m a 0 + get_or m (a + 1) 0
+
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 m a = 65536 * be16 m a + be16 m (a + 2)
+
+abbrev pub be48 : List ℕ → ℕ → ℕ
+be48 m a = 4294967296 * be16 m a + be32 m (a + 2)
+
+abbrev pub be64 : List ℕ → ℕ → ℕ
+be64 m a = 4294967296 * be32 m a + be32 m (a + 4)
+
+abbrev pub be128 : List ℕ → ℕ → ℕ
+be128 m a = 18446744073709551616 * be64 m a + be64 m (a + 8)
+
+abbrev pub put8 : List ℕ → ℕ → ℕ → List ℕ
+put8 m a v = set m a v
+
+abbrev pub put16 : List ℕ → ℕ → ℕ → List ℕ
+put16 m a v = set (set m a (v / 256)) (a + 1) (v % 256)
+
+abbrev pub put32 : List ℕ → ℕ → ℕ → List ℕ
+put32 m a v = put16 (put16 m a (v / 65536)) (a + 2) (v % 65536)
+
+abbrev pub put48 : List ℕ → ℕ → ℕ → List ℕ
+put48 m a v = put32 (put16 m a (v / 4294967296)) (a + 2) (v % 4294967296)
+
+abbrev pub put64 : List ℕ → ℕ → ℕ → List ℕ
+put64 m a v = put32 (put32 m a (v / 4294967296)) (a + 4) (v % 4294967296)
+
+abbrev pub put128 : List ℕ → ℕ → ℕ → List ℕ
+put128 m a v = put64 (put64 m a (v / 18446744073709551616)) (a + 8) (v % 18446744073709551616)
+
+-- ---- The Internet checksum (RFC 1071)
+
+-- One's complement addition of two 16-bit numbers.
+abbrev pub add1 : ℕ → ℕ → ℕ
+add1 a b = cond (ltb 65535 (a + b)) (a + b - 65535) (a + b)
+
+-- The one's complement sum of the big-endian 16-bit words of the bytes, a last odd byte padded with zero. `high` is a
+-- byte that waits for the second byte of its word.
+abbrev pub fold : ℕ → Option ℕ → List ℕ → ℕ
+fold acc None [] = acc
+fold acc (Some h) [] = add1 acc (256 * h)
+fold acc None (x ∷ rest) = fold acc (Some x) rest
+fold acc (Some h) (x ∷ rest) = fold (add1 acc (256 * h + x)) None rest
+
+-- checksum::data, without the final complement.
+abbrev pub sum : List ℕ → ℕ
+sum m = fold 0 None m
+
+-- ---- The checksum with vectors: plain sums of the bytes, folded once at the end
+
+-- The weight of a byte at an even place, the high byte of its word, or at an odd one.
+abbrev pub weight : ℕ → ℕ
+weight p = cond (eqb p 0) 256 1
+
+abbrev pub flip : ℕ → ℕ
+flip p = cond (eqb p 0) 1 0
+
+-- The plain sum of the big-endian words of the bytes, the first byte at parity `p`.
+abbrev pub weights : ℕ → List ℕ → ℕ
+weights p [] = 0
+weights p (x ∷ rest) = x * weight p + weights (flip p) rest
+
+-- What the one's complement sum is of words whose plain sum is `t`.
+abbrev pub norm : ℕ → ℕ
+norm t = cond (eqb t 0) 0 ((t - 1) % 65535 + 1)
+
+-- The bytes as 32-bit lanes.
+abbrev pub widened : List ℕ → List ℕ
+widened b = map (λ x. u32.from_number (u8.to_number x)) b
+
+-- One step of the vector loop: the next 32 bytes, widened and added to the lanes.
+abbrev pub step : List ℕ → List ℕ → List ℕ
+step acc b = zip_with u32.add acc (widened b)
+
+-- The lanes after `c` blocks of 32 bytes.
+abbrev pub cols : ℕ → List ℕ → List ℕ
+cols zero m = replicate 32 0
+cols (suc c) m = step (cols c m) (take 32 (drop (32 * c) m))
+
+-- checksum::combine, from `acc`.
+abbrev pub combine : ℕ → List ℕ → ℕ
+combine acc [] = acc
+combine acc (x ∷ rest) = combine (add1 acc x) rest
+
+-- The sum of the words of a number of 4 or 16 bytes, the highest first, as checksum::data gives it.
+abbrev pub word : ℕ → ℕ → ℕ
+word v k = v / 65536 ^ k % 65536
+
+abbrev pub words2 : ℕ → ℕ
+words2 v = add1 (add1 0 (word v 1)) (word v 0)
+
+abbrev pub words8 : ℕ → ℕ
+words8 v = add1 (add1 (add1 (add1 (add1 (add1 (add1 (add1 0 (word v 7)) (word v 6)) (word v 5)) (word v 4))
+             (word v 3)) (word v 2)) (word v 1)) (word v 0)
+
+-- The pseudo-headers of RFC 768 and RFC 8200, section 8.1: the addresses, the protocol, and the length modulo
+-- 2 ^ 16 for both, as the crate has it.
+abbrev pub pseudo : ℕ → ℕ → ℕ → ℕ → ℕ
+pseudo s d protocol len = add1 (add1 (add1 0 s) d) (add1 (add1 0 protocol) (len % 65536))
+
+abbrev pub pseudo_header : IpAddress → IpAddress → ℕ → ℕ → Option ℕ
+pseudo_header (Ipv4 s) (Ipv4 d) protocol len = Some (pseudo (words2 s) (words2 d) protocol len)
+pseudo_header (Ipv6 s) (Ipv6 d) protocol len = Some (pseudo (words8 s) (words8 d) protocol len)
+pseudo_header (Ipv4 _) (Ipv6 _) _ _ = None
+pseudo_header (Ipv6 _) (Ipv4 _) _ _ = None
+
+-- Whether a packet's checksum is right, with the pseudo-header's sum.
+abbrev pub verifies : ℕ → List ℕ → Bool
+verifies p m = eqb (add1 (add1 0 p) (sum m)) 65535
+
+-- The checksum to store, which makes `verifies` true.
+abbrev pub complement : ℕ → ℕ
+complement s = 65535 - s
+
+-- ---- Ethernet II
+
+pub record EthernetRepr : Type 0 where
+  pub src_addr : ℕ
+  pub dst_addr : ℕ
+  pub ethertype : ℕ
+
+abbrev pub parse_ethernet : List ℕ → Result EthernetRepr Error
+parse_ethernet m =
+  cond (ltb (length m) 14) (Err Malformed)
+    (Ok (record { src_addr = be48 m 6; dst_addr = be48 m 0; ethertype = be16 m 12 }))
+
+abbrev pub emit_ethernet : List ℕ → EthernetRepr → List ℕ
+emit_ethernet m e = put16 (put48 (put48 m 0 e.dst_addr) 6 e.src_addr) 12 e.ethertype
+
+-- ---- ARP, for Ethernet and IPv4 (RFC 826)
+
+pub record ArpRepr : Type 0 where
+  pub operation : ℕ
+  pub source_hardware_addr : ℕ
+  pub source_protocol_addr : ℕ
+  pub target_hardware_addr : ℕ
+  pub target_protocol_addr : ℕ
+
+-- The bytes that the packet's lengths of addresses call for.
+abbrev pub arp_len : List ℕ → ℕ
+arp_len m = 8 + 2 * get_or m 4 0 + 2 * get_or m 5 0
+
+abbrev pub parse_arp : List ℕ → Result ArpRepr Error
+parse_arp m =
+  cond (ltb (length m) 8 || ltb (length m) (arp_len m)) (Err Malformed)
+    (cond (eqb (be16 m 0) 1 && eqb (be16 m 2) 2048 && eqb (get_or m 4 0) 6 && eqb (get_or m 5 0) 4)
+       (Ok (record { operation = be16 m 6; source_hardware_addr = be48 m 8; source_protocol_addr = be32 m 14;
+                     target_hardware_addr = be48 m 18; target_protocol_addr = be32 m 24 }))
+       (Err Malformed))
+
+abbrev pub emit_arp : List ℕ → ArpRepr → List ℕ
+emit_arp m r =
+  put32 (put48 (put32 (put48 (put16 (put8 (put8 (put16 (put16 m 0 1) 2 2048) 4 6) 5 4) 6 r.operation)
+    8 r.source_hardware_addr) 14 r.source_protocol_addr) 18 r.target_hardware_addr) 24 r.target_protocol_addr
+
+-- ---- IPv4 (RFC 791)
+
+pub record Ipv4Repr : Type 0 where
+  pub src_addr : ℕ
+  pub dst_addr : ℕ
+  pub next_header : ℕ
+  pub payload_len : ℕ
+  pub hop_limit : ℕ
+
+abbrev pub ihl : List ℕ → ℕ
+ihl m = get_or m 0 0 % 16 * 4
+
+abbrev pub total_len : List ℕ → ℕ
+total_len m = be16 m 2
+
+abbrev pub ipv4_fits : List ℕ → Bool
+ipv4_fits m = leb 20 (length m) && leb (ihl m) (length m) && leb (ihl m) (total_len m)
+                && leb (total_len m) (length m) && leb 20 (ihl m)
+
+abbrev pub parse_ipv4 : List ℕ → Result (Ipv4Repr × ℕ) Error
+parse_ipv4 m =
+  cond (not (ipv4_fits m) || not (eqb (get_or m 0 0 / 16) 4) || not (eqb (sum (take (ihl m) m)) 65535))
+    (Err Malformed)
+    (Ok (record { src_addr = be32 m 12; dst_addr = be32 m 16; next_header = get_or m 9 0;
+                  payload_len = total_len m - ihl m; hop_limit = get_or m 8 0 }, ihl m))
+
+-- The header without its checksum, and then with it.
+abbrev pub ipv4_header : List ℕ → Ipv4Repr → List ℕ
+ipv4_header m r =
+  put32 (put32 (put16 (put8 (put8 (put16 (put16 (put16 (put8 (put8 m 0 69) 1 0) 2 (20 + r.payload_len)) 4 0)
+    6 16384) 8 r.hop_limit) 9 r.next_header) 10 0) 12 r.src_addr) 16 r.dst_addr
+
+abbrev pub emit_ipv4 : List ℕ → Ipv4Repr → List ℕ
+emit_ipv4 m r = put16 (ipv4_header m r) 10 (complement (sum (take 20 (ipv4_header m r))))
+
+-- ---- IPv6 (RFC 8200), the fixed header
+
+pub record Ipv6Repr : Type 0 where
+  pub src_addr : ℕ
+  pub dst_addr : ℕ
+  pub next_header : ℕ
+  pub payload_len : ℕ
+  pub hop_limit : ℕ
+
+abbrev pub parse_ipv6 : List ℕ → Result (Ipv6Repr × ℕ) Error
+parse_ipv6 m =
+  cond (ltb (length m) 40 || ltb (length m) (40 + be16 m 4) || not (eqb (get_or m 0 0 / 16) 6)) (Err Malformed)
+    (Ok (record { src_addr = be128 m 8; dst_addr = be128 m 24; next_header = get_or m 6 0;
+                  payload_len = be16 m 4; hop_limit = get_or m 7 0 }, 40))
+
+abbrev pub emit_ipv6 : List ℕ → Ipv6Repr → List ℕ
+emit_ipv6 m r =
+  put128 (put128 (put8 (put8 (put16 (put32 m 0 1610612736) 4 r.payload_len) 6 r.next_header) 7 r.hop_limit)
+    8 r.src_addr) 24 r.dst_addr
+
+-- ---- UDP (RFC 768)
+
+pub record UdpRepr : Type 0 where
+  pub src_port : ℕ
+  pub dst_port : ℕ
+
+abbrev pub udp_checks : IpAddress → IpAddress → List ℕ → Bool
+udp_checks src dst m =
+  eqb (be16 m 6) 0 ||
+  (elim (pseudo_header src dst 17 (be16 m 4)) [
+     None ↦ false
+   | Some p ↦ verifies p (take (be16 m 4) m) ])
+
+abbrev pub parse_udp : IpAddress → IpAddress → List ℕ → Result (UdpRepr × ℕ) Error
+parse_udp src dst m =
+  cond (ltb (length m) 8 || ltb (length m) (be16 m 4) || ltb (be16 m 4) 8 || eqb (be16 m 2) 0
+        || not (udp_checks src dst m))
+    (Err Malformed)
+    (Ok (record { src_port = be16 m 0; dst_port = be16 m 2 }, 8))
+
+-- The header with a checksum of 0, and then with the checksum, which is 65535 for a sum of 0.
+abbrev pub udp_header : List ℕ → UdpRepr → ℕ → List ℕ
+udp_header m r n = put16 (put16 (put16 (put16 m 0 r.src_port) 2 r.dst_port) 4 (8 + n)) 6 0
+
+abbrev pub udp_sum : ℕ → List ℕ → ℕ → ℕ
+udp_sum p m n = complement (add1 (add1 0 p) (sum (take (8 + n) m)))
+
+abbrev pub emit_udp : List ℕ → UdpRepr → ℕ → ℕ → List ℕ
+emit_udp m r p n = put16 (udp_header m r n) 6 (cond (eqb (udp_sum p (udp_header m r n) n) 0) 65535 (udp_sum p (udp_header m r n) n))
+
+-- ---- ICMPv4 echo (RFC 792)
+
+pub record Icmpv4Repr : Type 0 where
+  pub request : Bool
+  pub ident : ℕ
+  pub seq_no : ℕ
+
+abbrev pub parse_icmpv4 : List ℕ → Result (Icmpv4Repr × ℕ) Error
+parse_icmpv4 m =
+  cond (ltb (length m) 8 || not (eqb (sum m) 65535) || not (eqb (get_or m 1 0) 0)) (Err Malformed)
+    (cond (eqb (get_or m 0 0) 8) (Ok (record { request = true; ident = be16 m 4; seq_no = be16 m 6 }, 8))
+       (cond (eqb (get_or m 0 0) 0) (Ok (record { request = false; ident = be16 m 4; seq_no = be16 m 6 }, 8))
+          (Err Malformed)))
+
+abbrev pub icmpv4_header : List ℕ → Icmpv4Repr → List ℕ
+icmpv4_header m e = put16 (put16 (put16 (put8 (put8 m 0 (cond e.request 8 0)) 1 0) 2 0) 4 e.ident) 6 e.seq_no
+
+abbrev pub emit_icmpv4 : List ℕ → Icmpv4Repr → List ℕ
+emit_icmpv4 m e = put16 (icmpv4_header m e) 2 (complement (sum (icmpv4_header m e)))
+
+-- ---- What each emitter does with a buffer: it refuses one that is too short, or a length that doesn't fit.
+
+abbrev pub Emitted : Type 0
+Emitted = List ℕ × Result ⊤ Error
+
+abbrev pub refuse : List ℕ → Emitted
+refuse m = (m, Err Exhausted)
+
+abbrev pub ethernet_into : List ℕ → EthernetRepr → Emitted
+ethernet_into m e = cond (ltb (length m) 14) (refuse m) (emit_ethernet m e, Ok tt)
+
+abbrev pub arp_into : List ℕ → ArpRepr → Emitted
+arp_into m r = cond (ltb (length m) 28) (refuse m) (emit_arp m r, Ok tt)
+
+abbrev pub ipv4_into : List ℕ → Ipv4Repr → Emitted
+ipv4_into m r = cond (ltb (length m) 20 || ltb 65515 r.payload_len) (refuse m) (emit_ipv4 m r, Ok tt)
+
+abbrev pub ipv6_into : List ℕ → Ipv6Repr → Emitted
+ipv6_into m r = cond (ltb (length m) 40 || ltb 65535 r.payload_len) (refuse m) (emit_ipv6 m r, Ok tt)
+
+abbrev pub udp_into : List ℕ → UdpRepr → IpAddress → IpAddress → ℕ → Emitted
+udp_into m r src dst n =
+  cond (ltb (length m) (8 + n) || ltb 65527 n) (refuse m)
+    (elim (pseudo_header src dst 17 (8 + n)) [
+       None ↦ refuse m
+     | Some p ↦ (emit_udp m r p n, Ok tt) ])
+
+abbrev pub icmpv4_into : List ℕ → Icmpv4Repr → Emitted
+icmpv4_into m e = cond (ltb (length m) 8) (refuse m) (emit_icmpv4 m e, Ok tt)
+
+-- ---- TCP (RFC 9293), with the options of RFC 7323 and RFC 2018
+
+-- What the options give. Later options of a kind replace earlier ones.
+pub record Opts : Type 0 where
+  pub mss : Option ℕ
+  pub ws : Option ℕ
+  pub sackp : Bool
+  pub sack : List (Option (ℕ × ℕ))
+  pub ts : Option (ℕ × ℕ)
+
+abbrev pub no_opts : Opts
+no_opts = record { mss = None; ws = None; sackp = false; sack = None ∷ None ∷ None ∷ []; ts = None }
+
+-- Block `j / 8` of a SACK option whose `n` bytes of data start at `a`.
+abbrev pub block : List ℕ → ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+block m a n j = cond (ltb j n) (Some (be32 m (a + j), be32 m (a + j + 4))) None
+
+-- One option of kind `k` and length `l`, whose data starts at `a`. Kinds that the crate doesn't know, and a timestamp
+-- of the wrong length, are skipped.
+abbrev pub apply : ℕ → ℕ → List ℕ → ℕ → Opts → Result Opts Error
+apply k l m a s =
+  cond (eqb k 2) (cond (eqb l 4) (Ok (record { mss = Some (be16 m a); ws = s.ws; sackp = s.sackp; sack = s.sack; ts = s.ts }))
+                    (Err Malformed))
+  (cond (eqb k 3) (cond (eqb l 3)
+                     (Ok (record { mss = s.mss; ws = Some (cond (ltb 14 (get_or m a 0)) 14 (get_or m a 0)); sackp = s.sackp;
+                                   sack = s.sack; ts = s.ts }))
+                     (Err Malformed))
+  (cond (eqb k 4) (cond (eqb l 2) (Ok (record { mss = s.mss; ws = s.ws; sackp = true; sack = s.sack; ts = s.ts }))
+                     (Err Malformed))
+  (cond (eqb k 5) (cond (ltb l 10 || not (eqb ((l - 2) % 8) 0)) (Err Malformed)
+                     (Ok (record { mss = s.mss; ws = s.ws; sackp = s.sackp;
+                                   sack = block m a (l - 2) 0 ∷ block m a (l - 2) 8 ∷ block m a (l - 2) 16 ∷ [];
+                                   ts = s.ts })))
+  (cond (eqb k 8 && eqb l 10)
+     (Ok (record { mss = s.mss; ws = s.ws; sackp = s.sackp; sack = s.sack; ts = Some (be32 m a, be32 m (a + 4)) }))
+     (Ok s)))))
+
+-- The options from `i` to the end of the header `e`. Each step reads at least one byte, so `e - i` steps suffice.
+abbrev pub walk : ℕ → List ℕ → ℕ → ℕ → Opts → Result Opts Error
+walk zero m i e s = Ok s
+walk (suc f) m i e s =
+  cond (leb e i || eqb (get_or m i 0) 0) (Ok s)
+  (cond (eqb (get_or m i 0) 1) (walk f m (i + 1) e s)
+  (cond (leb e (i + 1) || ltb (get_or m (i + 1) 0) 2 || ltb (e - i) (get_or m (i + 1) 0)) (Err Malformed)
+     (elim (apply (get_or m i 0) (get_or m (i + 1) 0) m (i + 2) s) [
+        Err x ↦ Err x
+      | Ok t ↦ walk f m (i + get_or m (i + 1) 0) e t ])))
+
+pub record TcpRepr : Type 0 where
+  pub src_port : ℕ
+  pub dst_port : ℕ
+  pub control : Control
+  pub seq_number : ℕ
+  pub ack_number : Option ℕ
+  pub window_len : ℕ
+  pub window_scale : Option ℕ
+  pub max_seg_size : Option ℕ
+  pub sack_permitted : Bool
+  pub sack_ranges : List (Option (ℕ × ℕ))
+  pub timestamp : Option (ℕ × ℕ)
+
+abbrev pub tcp_hl : List ℕ → ℕ
+tcp_hl m = get_or m 12 0 / 16 * 4
+
+-- Bit `b` of the flags: FIN 1, SYN 2, RST 4, PSH 8, ACK 16.
+abbrev pub flag : List ℕ → ℕ → Bool
+flag m b = eqb (get_or m 13 0 / b % 2) 1
+
+-- At most one of SYN, FIN and RST, and PSH only alone.
+abbrev pub control_of : List ℕ → Option Control
+control_of m =
+  cond (not (flag m 2) && not (flag m 1) && not (flag m 4)) (Some (cond (flag m 8) Psh Plain))
+  (cond (flag m 2 && not (flag m 1) && not (flag m 4)) (Some Syn)
+  (cond (not (flag m 2) && flag m 1 && not (flag m 4)) (Some Fin)
+  (cond (not (flag m 2) && not (flag m 1) && flag m 4) (Some Rst) None)))
+
+abbrev pub parse_tcp : IpAddress → IpAddress → List ℕ → Result (TcpRepr × ℕ) Error
+parse_tcp src dst m =
+  cond (ltb (length m) 20 || ltb (length m) (tcp_hl m) || ltb (tcp_hl m) 20 || eqb (be16 m 0) 0 || eqb (be16 m 2) 0)
+    (Err Malformed)
+  (elim (pseudo_header src dst 6 (length m)) [
+     None ↦ Err Malformed
+   | Some p ↦ cond (not (verifies p m)) (Err Malformed)
+       (elim (control_of m) [
+          None ↦ Err Malformed
+        | Some c ↦ elim (walk (tcp_hl m - 20) m 20 (tcp_hl m) no_opts) [
+             Err x ↦ Err x
+           | Ok s ↦ Ok (record { src_port = be16 m 0; dst_port = be16 m 2; control = c; seq_number = be32 m 4;
+                                 ack_number = cond (flag m 16) (Some (be32 m 8)) None; window_len = be16 m 14;
+                                 window_scale = s.ws; max_seg_size = s.mss; sack_permitted = s.sackp;
+                                 sack_ranges = s.sack; timestamp = s.ts }, tcp_hl m) ] ]) ])
+
+-- The length of the header that the emitter writes, padded to 4 bytes. It counts SACK blocks also where it doesn't
+-- write them, as the crate does.
+abbrev pub some_n : Option (ℕ × ℕ) → ℕ
+some_n None = 0
+some_n (Some _) = 1
+
+abbrev pub blocks : TcpRepr → ℕ
+blocks r = some_n (get_or r.sack_ranges 0 None) + some_n (get_or r.sack_ranges 1 None) + some_n (get_or r.sack_ranges 2 None)
+
+abbrev pub is_some : Option ℕ → ℕ → ℕ
+is_some None n = 0
+is_some (Some _) n = n
+
+abbrev pub raw_len : TcpRepr → ℕ
+raw_len r = 20 + is_some r.max_seg_size 4 + is_some r.window_scale 3 + cond r.sack_permitted 2 0
+              + (elim r.timestamp [ None ↦ 0 | Some _ ↦ 10 ]) + cond (eqb (blocks r) 0) 0 (8 * blocks r + 2)
+
+abbrev pub tcp_header_len : TcpRepr → ℕ
+tcp_header_len r = (raw_len r + 3) / 4 * 4
+
+abbrev pub control_bits : Control → ℕ
+control_bits Plain = 0
+control_bits Psh = 8
+control_bits Syn = 2
+control_bits Fin = 1
+control_bits Rst = 4
+
+-- Bytes and the place to write next.
+abbrev pub Cursor : Type 0
+Cursor = List ℕ × ℕ
+
+abbrev pub put_mss : Cursor → Option ℕ → Cursor
+put_mss c None = c
+put_mss c (Some v) = (put16 (put8 (put8 c.0 c.1 2) (c.1 + 1) 4) (c.1 + 2) v, c.1 + 4)
+
+abbrev pub put_ws : Cursor → Option ℕ → Cursor
+put_ws c None = c
+put_ws c (Some v) = (put8 (put8 (put8 c.0 c.1 3) (c.1 + 1) 3) (c.1 + 2) v, c.1 + 3)
+
+abbrev pub put_block : Cursor → Option (ℕ × ℕ) → Cursor
+put_block c None = c
+put_block c (Some b) = (put32 (put32 c.0 c.1 b.0) (c.1 + 4) b.1, c.1 + 8)
+
+-- SACK permitted, or else the blocks that are there, packed, if the segment acknowledges.
+abbrev pub put_sack : Cursor → TcpRepr → Cursor
+put_sack c r =
+  cond r.sack_permitted (put8 (put8 c.0 c.1 4) (c.1 + 1) 2, c.1 + 2)
+    (cond (not (eqb (blocks r) 0) && (elim r.ack_number [ None ↦ false | Some _ ↦ true ]))
+       ((put_block (put_block (put_block (put8 (put8 c.0 c.1 5) (c.1 + 1) (8 * blocks r + 2), c.1 + 2)
+           (get_or r.sack_ranges 0 None)) (get_or r.sack_ranges 1 None)) (get_or r.sack_ranges 2 None)).0,
+        c.1 + 8 * blocks r + 2)
+       c)
+
+abbrev pub put_ts : Cursor → Option (ℕ × ℕ) → Cursor
+put_ts c None = c
+put_ts c (Some t) = (put32 (put32 (put8 (put8 c.0 c.1 8) (c.1 + 1) 10) (c.1 + 2) t.0) (c.1 + 6) t.1, c.1 + 10)
+
+-- Zeros in the `n` bytes from `p`: the end of the options and their padding.
+abbrev pub zeros : List ℕ → ℕ → ℕ → List ℕ
+zeros m p zero = m
+zeros m p (suc n) = zeros (set m p 0) (p + 1) n
+
+abbrev pub tcp_fixed : List ℕ → TcpRepr → List ℕ
+tcp_fixed m r =
+  put16 (put16 (put32 (put32 (put16 (put16 m 0 r.src_port) 2 r.dst_port) 4 r.seq_number) 8
+      (elim r.ack_number [ None ↦ 0 | Some a ↦ a ])) 14 r.window_len) 12
+    (tcp_header_len r / 4 * 4096 + control_bits r.control + (elim r.ack_number [ None ↦ 0 | Some _ ↦ 16 ]))
+
+abbrev pub tcp_options : List ℕ → TcpRepr → Cursor
+tcp_options m r = put_ts (put_sack (put_ws (put_mss (tcp_fixed m r, 20) r.max_seg_size) r.window_scale) r) r.timestamp
+
+abbrev pub tcp_unsummed : List ℕ → TcpRepr → List ℕ
+tcp_unsummed m r =
+  put16 (put16 (zeros (tcp_options m r).0 (tcp_options m r).1 (tcp_header_len r - (tcp_options m r).1)) 18 0) 16 0
+
+abbrev pub emit_tcp : List ℕ → TcpRepr → ℕ → List ℕ
+emit_tcp m r p = put16 (tcp_unsummed m r) 16 (complement (add1 (add1 0 p) (sum (tcp_unsummed m r))))
+
+-- The emitter refuses a header of more than 60 bytes, and a buffer shorter than it.
+abbrev pub tcp_into : List ℕ → TcpRepr → IpAddress → IpAddress → Emitted
+tcp_into m r src dst =
+  cond (ltb 60 (tcp_header_len r) || ltb (length m) (tcp_header_len r)) (refuse m)
+    (elim (pseudo_header src dst 6 (length m)) [
+       None ↦ refuse m
+     | Some p ↦ (emit_tcp m r p, Ok tt) ])

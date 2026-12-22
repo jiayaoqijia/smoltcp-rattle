@@ -1,0 +1,12 @@
+{
+  "name": "smoltcp-rattle",
+  "version": "0.1.0",
+  "description": "Use smoltcp-rattle, the proved wire formats of smoltcp for Rattle: the Internet checksum and the headers of Ethernet, ARP, IPv4, IPv6, UDP, ICMPv4 echo and TCP with its options, each parser and emitter equal to a definition.",
+  "author": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/jiayaoqijia/smoltcp-rattle",
+  "repository": "https://github.com/jiayaoqijia/smoltcp-rattle"
+}

@@ -1,0 +1,2353 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The TCP socket of smoltcp 0.14.0: its state machine, its buffers over the caller's storage, the assembler for
+//! segments out of order, retransmission with the crate's timer, and delayed ACK, without congestion control. Each
+//! function's contract is the definition of the same name in `tcp/specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use smoltcp::{Control, IpAddress, TcpRepr};
+use storage::{Assembler, RingBuffer};
+
+ghost { from Rattle.storage.specs use window, capacity, read_allocated };
+
+// ---- Sequence numbers, modulo 2 ^ 32
+
+/// `a + n`, modulo 2 ^ 32.
+#[total]
+fn seq_add(a: u32, n: usize) -> u32
+    ensures { result ≡ specs.seq_add a n }
+{
+    ((a as u64 + (n % 4294967296) as u64) % 4294967296) as u32
+}
+
+/// `a - n`, modulo 2 ^ 32.
+#[total]
+fn seq_sub(a: u32, n: usize) -> u32
+    ensures { result ≡ specs.seq_sub a n }
+{
+    ((a as u64 + 4294967296 - (n % 4294967296) as u64) % 4294967296) as u32
+}
+
+/// `a - b` modulo 2 ^ 32, as the crate's `i32` difference.
+#[total]
+fn seq_gap(a: u32, b: u32) -> u64
+    ensures { result ≡ specs.seq_gap a b }
+    ensures small { result < 4294967296 }
+{
+    (a as u64 + 4294967296 - b as u64) % 4294967296
+}
+
+/// `a - b` as a length, and 0 where `b` is after `a`.
+#[total]
+fn seq_diff(a: u32, b: u32) -> usize
+    ensures { result ≡ specs.seq_diff a b }
+    ensures small { result < 2147483648 }
+{
+    let d = seq_gap(a, b);
+    if d < 2147483648 { d as usize } else { 0 }
+}
+
+#[total]
+fn seq_lt(a: u32, b: u32) -> bool
+    ensures { result ≡ specs.seq_lt a b }
+{
+    seq_gap(a, b) >= 2147483648
+}
+
+#[total]
+fn seq_le(a: u32, b: u32) -> bool
+    ensures { result ≡ specs.seq_le a b }
+{
+    let d = seq_gap(a, b);
+    d == 0 || d >= 2147483648
+}
+
+#[total]
+fn seq_gt(a: u32, b: u32) -> bool
+    ensures { result ≡ specs.seq_gt a b }
+{
+    let d = seq_gap(a, b);
+    d > 0 && d < 2147483648
+}
+
+#[total]
+fn seq_ge(a: u32, b: u32) -> bool
+    ensures { result ≡ specs.seq_ge a b }
+{
+    seq_gap(a, b) < 2147483648
+}
+
+#[total]
+fn seq_max(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.seq_max a b }
+{
+    if seq_gt(a, b) { a } else { b }
+}
+
+#[total]
+fn seq_min(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.seq_min a b }
+{
+    if seq_lt(a, b) { a } else { b }
+}
+
+// ---- Time, in microseconds from 0
+
+const MOST_TIME: u64 = 18446744073709551615;
+
+/// `t + d`, which stops at the largest `u64`.
+#[total]
+fn later(t: u64, d: u64) -> u64
+    ensures { result ≡ specs.later t d }
+{
+    if t > MOST_TIME - d { MOST_TIME } else { t + d }
+}
+
+#[total]
+fn smaller(a: usize, b: usize) -> usize
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// `a - b`, or 0.
+#[total]
+fn less(a: usize, b: usize) -> usize
+    ensures { result ≡ a - b }
+{
+    if a < b { 0 } else { a - b }
+}
+
+/// `n << k` on a `usize`, and 0 for `k` above 63.
+#[total]
+fn shifted(n: u16, k: u8) -> usize
+    ensures { result ≡ specs.shifted n k }
+{
+    if k > 63 { 0 } else { (n as usize) << (k as u32) }
+}
+
+/// `n >> k`, and 0 for `k` above 63.
+#[total]
+fn unshifted(n: usize, k: u8) -> usize
+    ensures { result ≡ specs.unshifted n k }
+{
+    if k > 63 { 0 } else { n >> (k as u32) }
+}
+
+/// `u16::try_from(n).unwrap_or(u16::MAX)`.
+#[total]
+fn clamp16(n: usize) -> u16
+    ensures { result ≡ min n 65535 }
+{
+    if n > 65535 { 65535 } else { n as u16 }
+}
+
+// ---- The state, the timers and the round-trip time
+
+/// The states of RFC 9293.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum State {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+}
+
+/// The crate's `Timer`. Times are in microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Timer {
+    /// Idle, with the time of the next keep-alive.
+    Idle(Option<u64>),
+    Retransmit(u64),
+    FastRetransmit,
+    /// The time of the next probe, and the delay.
+    ZeroWindowProbe(u64, u64),
+    CloseAt(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum AckDelayTimer {
+    AckIdle,
+    AckWaiting(u64),
+    AckImmediate,
+}
+
+const RTTE_INITIAL_RTO: u32 = 1000;
+const RTTE_MIN_RTO: u64 = 1000;
+const RTTE_MAX_RTO: u64 = 60000;
+const ACK_DELAY_DEFAULT: u64 = 10000;
+const CLOSE_DELAY: u64 = 10000000;
+const DEFAULT_MSS: usize = 536;
+const MIN_REMOTE_MSS: usize = 48;
+
+/// The crate's estimate of the round-trip time, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct RttEstimator {
+    have_measurement: bool,
+    srtt: u32,
+    rttvar: u32,
+    rto: u32,
+    timestamp: Option<(u64, u32)>,
+    max_seq_sent: Option<u32>,
+    rto_count: u8,
+}
+
+impl Model for RttEstimator {
+    ghost Value = { specs.Rtte };
+    ghost RttEstimator = {
+        λ have_measurement srtt rttvar rto timestamp max_seq_sent rto_count.
+          record { have_measurement = have_measurement; srtt = srtt; rttvar = rttvar; rto = rto;
+                   timestamp = timestamp; max_seq_sent = max_seq_sent; rto_count = rto_count }
+    };
+}
+
+#[total]
+fn rtte_new() -> RttEstimator
+    ensures { result ≡ specs.rtte_new }
+{
+    RttEstimator {
+        have_measurement: false,
+        srtt: 0,
+        rttvar: 0,
+        rto: RTTE_INITIAL_RTO,
+        timestamp: None,
+        max_seq_sent: None,
+        rto_count: 0,
+    }
+}
+
+#[total]
+fn to_u32(n: u64) -> u32
+    ensures { result ≡ min n 4294967295 }
+{
+    if n > 4294967295 { 4294967295 } else { n as u32 }
+}
+
+impl RttEstimator {
+    /// The retransmission timeout, in microseconds.
+    #[total]
+    fn retransmission_timeout(&self) -> u64
+        ensures { result ≡ 1000 * self.now.rto }
+    {
+        1000 * self.rto as u64
+    }
+
+    #[total]
+    fn sample(&mut self, new_rtt: u32)
+        ensures { self.new ≡ specs.sample self.old new_rtt }
+    {
+        if self.have_measurement {
+            let srtt = self.srtt as u64;
+            let new = new_rtt as u64;
+            let diff = if srtt < new { new - srtt } else { srtt - new };
+            self.rttvar = to_u32((self.rttvar as u64 * 3 + diff + 3) / 4);
+            self.srtt = to_u32((srtt * 7 + new + 7) / 8);
+        } else {
+            self.have_measurement = true;
+            self.srtt = new_rtt;
+            self.rttvar = new_rtt / 2;
+        }
+        let k = self.rttvar as u64 * 4;
+        let margin = if k > 5 { k } else { 5 };
+        let rto = self.srtt as u64 + margin;
+        self.rto = if rto < RTTE_MIN_RTO { RTTE_MIN_RTO as u32 } else if rto > RTTE_MAX_RTO { RTTE_MAX_RTO as u32 } else { rto as u32 };
+        self.rto_count = 0;
+    }
+
+    #[total]
+    fn on_send(&mut self, now: u64, seq: u32)
+        ensures { self.new ≡ specs.on_send self.old now seq }
+    {
+        let newer = match self.max_seq_sent {
+            Some(m) => seq_gt(seq, m),
+            None => true,
+        };
+        if newer {
+            self.max_seq_sent = Some(seq);
+            if self.timestamp.is_none() {
+                self.timestamp = Some((now, seq));
+            }
+        }
+    }
+
+    #[total]
+    fn on_ack(&mut self, now: u64, seq: u32)
+        ensures { self.new ≡ specs.on_ack self.old now seq }
+    {
+        match self.timestamp {
+            Some((sent_at, sent_seq)) => {
+                if seq_ge(seq, sent_seq) {
+                    let gap = if now < sent_at { sent_at - now } else { now - sent_at };
+                    self.sample(((gap / 1000) % 4294967296) as u32);
+                    self.timestamp = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    #[total]
+    fn on_rto(&mut self)
+        ensures { self.new ≡ specs.on_rto self.old }
+    {
+        let doubled = 2 * self.rto as u64;
+        self.rto = if doubled > RTTE_MAX_RTO { RTTE_MAX_RTO as u32 } else { doubled as u32 };
+        let count = if self.rto_count == 255 { 255 } else { self.rto_count + 1 };
+        if count >= 3 {
+            self.rto_count = 0;
+            self.have_measurement = false;
+        } else {
+            self.rto_count = count;
+        }
+    }
+
+    #[total]
+    fn on_retransmit(&mut self)
+        ensures { self.new ≡ specs.on_retransmit self.old }
+    {
+        self.timestamp = None;
+    }
+}
+
+#[total]
+fn time_of(now: u64, interval: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.time_of now interval }
+{
+    match interval {
+        Some(i) => Some(later(now, i)),
+        None => None,
+    }
+}
+
+impl Timer {
+    #[total]
+    fn should_keep_alive(self, now: u64) -> bool
+        ensures { result ≡ specs.should_keep_alive self now }
+    {
+        match self {
+            Timer::Idle(Some(at)) => now >= at,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn should_retransmit(self, now: u64) -> bool
+        ensures { result ≡ specs.should_retransmit self now }
+    {
+        match self {
+            Timer::Retransmit(at) => now >= at,
+            Timer::FastRetransmit => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn should_close(self, now: u64) -> bool
+        ensures { result ≡ specs.should_close self now }
+    {
+        match self {
+            Timer::CloseAt(at) => now >= at,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn should_zero_window_probe(self, now: u64) -> bool
+        ensures { result ≡ specs.should_zero_window_probe self now }
+    {
+        match self {
+            Timer::ZeroWindowProbe(at, _) => now >= at,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn set_keep_alive(self) -> Timer
+        ensures { result ≡ specs.set_keep_alive self }
+    {
+        match self {
+            Timer::Idle(None) => Timer::Idle(Some(0)),
+            other => other,
+        }
+    }
+
+    #[total]
+    fn rewind_keep_alive(self, now: u64, interval: Option<u64>) -> Timer
+        ensures { result ≡ specs.rewind_keep_alive self now interval }
+    {
+        match self {
+            Timer::Idle(_) => Timer::Idle(time_of(now, interval)),
+            other => other,
+        }
+    }
+
+    #[total]
+    fn set_for_retransmit(self, now: u64, delay: u64) -> Timer
+        ensures { result ≡ specs.set_for_retransmit self now delay }
+    {
+        match self {
+            Timer::CloseAt(at) => Timer::CloseAt(at),
+            _ => Timer::Retransmit(later(now, delay)),
+        }
+    }
+
+    #[total]
+    fn rewind_zero_window_probe(self, now: u64) -> Timer
+        ensures { result ≡ specs.rewind_zero_window_probe self now }
+    {
+        match self {
+            Timer::ZeroWindowProbe(_, delay) => {
+                let d = if delay > 30000000 { 60000000 } else { 2 * delay };
+                Timer::ZeroWindowProbe(later(now, d), d)
+            }
+            other => other,
+        }
+    }
+
+    #[total]
+    fn is_idle(self) -> bool
+        ensures { result ≡ specs.is_idle self }
+    {
+        match self {
+            Timer::Idle(_) => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn is_zero_window_probe(self) -> bool
+        ensures { result ≡ specs.is_zero_window_probe self }
+    {
+        match self {
+            Timer::ZeroWindowProbe(_, _) => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn should_retransmit_fast(self) -> bool
+        ensures { result ≡ specs.is_fast self }
+    {
+        match self {
+            Timer::FastRetransmit => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn is_retransmit(self) -> bool
+        ensures { result ≡ specs.is_retransmit self }
+    {
+        match self {
+            Timer::Retransmit(_) => true,
+            Timer::FastRetransmit => true,
+            _ => false,
+        }
+    }
+}
+
+// ---- Addresses
+
+#[total]
+fn same_addr(a: IpAddress, b: IpAddress) -> bool
+    ensures { result ≡ specs.addr_eq a b }
+{
+    match (a, b) {
+        (IpAddress::Ipv4(x), IpAddress::Ipv4(y)) => x == y,
+        (IpAddress::Ipv6(x), IpAddress::Ipv6(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_unspecified(a: IpAddress) -> bool
+    ensures { result ≡ specs.unspecified a }
+{
+    match a {
+        IpAddress::Ipv4(x) => x == 0,
+        IpAddress::Ipv6(x) => x == 0,
+    }
+}
+
+#[total]
+fn same_version(a: IpAddress, b: IpAddress) -> bool
+    ensures { result ≡ specs.same_version a b }
+{
+    match (a, b) {
+        (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => true,
+        (IpAddress::Ipv6(_), IpAddress::Ipv6(_)) => true,
+        _ => false,
+    }
+}
+
+/// The two ends of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Tuple {
+    pub local_addr: IpAddress,
+    pub local_port: u16,
+    pub remote_addr: IpAddress,
+    pub remote_port: u16,
+}
+
+impl Model for Tuple {
+    ghost Value = { specs.Tuple };
+    ghost Tuple = {
+        λ local_addr local_port remote_addr remote_port.
+          record { local_addr = local_addr; local_port = local_port; remote_addr = remote_addr; remote_port = remote_port }
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum ListenError {
+    ListenInvalidState,
+    ListenUnaddressable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum ConnectError {
+    ConnectInvalidState,
+    ConnectUnaddressable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum SendError {
+    SendInvalidState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum RecvError {
+    RecvInvalidState,
+    Finished,
+}
+
+/// A segment to send: the addresses, the hop limit, the header and the payload.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Outgoing {
+    pub src_addr: IpAddress,
+    pub dst_addr: IpAddress,
+    pub hop_limit: u8,
+    pub repr: TcpRepr,
+    pub payload: Vec<u8>,
+}
+
+impl Model for Outgoing {
+    ghost Value = { specs.Outgoing };
+    ghost Outgoing = {
+        λ src_addr dst_addr hop_limit repr payload.
+          record { src_addr = src_addr; dst_addr = dst_addr; hop_limit = hop_limit; repr = repr; payload = payload }
+    };
+}
+
+// ---- The socket
+
+/// A TCP socket, as `smoltcp::socket::tcp::Socket` without congestion control or timestamps. Its buffers are the
+/// storage that the caller gives.
+#[derive(Debug, Drop)]
+pub struct Socket {
+    state: State,
+    timer: Timer,
+    rtte: RttEstimator,
+    assembler: Assembler,
+    rx_buffer: RingBuffer,
+    rx_fin_received: bool,
+    tx_buffer: RingBuffer,
+    timeout: Option<u64>,
+    keep_alive: Option<u64>,
+    hop_limit: Option<u8>,
+    listen_addr: Option<IpAddress>,
+    listen_port: u16,
+    tuple: Option<Tuple>,
+    local_seq_no: u32,
+    remote_seq_no: u32,
+    remote_last_seq: u32,
+    remote_last_ack: Option<u32>,
+    remote_last_win: u16,
+    remote_win_shift: u8,
+    remote_win_len: usize,
+    remote_win_scale: Option<u8>,
+    remote_has_sack: bool,
+    remote_mss: usize,
+    remote_last_ts: Option<u64>,
+    local_rx_last_seq: Option<u32>,
+    local_rx_last_ack: Option<u32>,
+    local_rx_dup_acks: u8,
+    pending_fast_retransmit: bool,
+    ack_delay: Option<u64>,
+    ack_delay_timer: AckDelayTimer,
+    challenge_ack_timer: u64,
+    nagle: bool,
+}
+
+impl Model for Socket {
+    ghost Value = { specs.Sock };
+    ghost Socket = {
+        λ state timer rtte assembler rx_buffer rx_fin_received tx_buffer timeout keep_alive hop_limit listen_addr
+          listen_port tuple local_seq_no remote_seq_no remote_last_seq remote_last_ack remote_last_win remote_win_shift
+          remote_win_len remote_win_scale remote_has_sack remote_mss remote_last_ts local_rx_last_seq local_rx_last_ack
+          local_rx_dup_acks pending_fast_retransmit ack_delay ack_delay_timer challenge_ack_timer nagle.
+          record { state = state; timer = timer; rtte = rtte; assembler = assembler; rx = rx_buffer;
+                   rx_fin_received = rx_fin_received; tx = tx_buffer; timeout = timeout; keep_alive = keep_alive;
+                   hop_limit = hop_limit; listen_addr = listen_addr; listen_port = listen_port; tuple = tuple;
+                   local_seq_no = local_seq_no; remote_seq_no = remote_seq_no; remote_last_seq = remote_last_seq;
+                   remote_last_ack = remote_last_ack; remote_last_win = remote_last_win;
+                   remote_win_shift = remote_win_shift; remote_win_len = remote_win_len;
+                   remote_win_scale = remote_win_scale; remote_has_sack = remote_has_sack; remote_mss = remote_mss;
+                   remote_last_ts = remote_last_ts; local_rx_last_seq = local_rx_last_seq;
+                   local_rx_last_ack = local_rx_last_ack; local_rx_dup_acks = local_rx_dup_acks;
+                   pending_fast_retransmit = pending_fast_retransmit; ack_delay = ack_delay;
+                   ack_delay_timer = ack_delay_timer; challenge_ack_timer = challenge_ack_timer; nagle = nagle }
+    };
+}
+
+/// The number of bits of `n`: 64 less its leading zeros.
+#[total]
+fn bits(n: usize) -> u8
+    ensures { result ≡ specs.bits n 64 }
+    ensures small { result ≤ 64 }
+{
+    let mut m = n;
+    let mut b: u8 = 0;
+    let mut fuel: u8 = 64;
+    while fuel > 0 {
+        if m == 0 {
+            return b;
+        }
+        m = m / 2;
+        b = b + 1;
+        fuel = fuel - 1;
+    }
+    b
+}
+
+/// The shift of the window that this side asks for: the bits of the receive buffer's size, less 16.
+#[total]
+fn win_shift(capacity: usize) -> u8
+    ensures { result ≡ specs.bits capacity 64 - 16 }
+{
+    let b = bits(capacity);
+    if b > 16 { b - 16 } else { 0 }
+}
+
+const MOST_BUFFER: usize = 1073741824;
+
+impl Socket {
+    /// A closed socket over the two buffers. None if either is larger than 1 GiB, more than its sequence numbers can
+    /// count.
+    #[total]
+    pub fn new(rx: Vec<u8>, tx: Vec<u8>) -> Option<Socket>
+        ensures { result ≡ specs.new rx tx }
+    {
+        if rx.len() > MOST_BUFFER || tx.len() > MOST_BUFFER {
+            return None;
+        }
+        let shift = win_shift(rx.len());
+        Some(Socket {
+            state: State::Closed,
+            timer: Timer::Idle(None),
+            rtte: rtte_new(),
+            assembler: Assembler::new(),
+            rx_buffer: RingBuffer::new(rx),
+            rx_fin_received: false,
+            tx_buffer: RingBuffer::new(tx),
+            timeout: None,
+            keep_alive: None,
+            hop_limit: None,
+            listen_addr: None,
+            listen_port: 0,
+            tuple: None,
+            local_seq_no: 0,
+            remote_seq_no: 0,
+            remote_last_seq: 0,
+            remote_last_ack: None,
+            remote_last_win: 0,
+            remote_win_shift: shift,
+            remote_win_len: 0,
+            remote_win_scale: None,
+            remote_has_sack: false,
+            remote_mss: DEFAULT_MSS,
+            remote_last_ts: None,
+            local_rx_last_seq: None,
+            local_rx_last_ack: None,
+            local_rx_dup_acks: 0,
+            pending_fast_retransmit: false,
+            ack_delay: Some(ACK_DELAY_DEFAULT),
+            ack_delay_timer: AckDelayTimer::AckIdle,
+            challenge_ack_timer: 0,
+            nagle: true,
+        })
+    }
+
+    /// The crate's `reset`: back to Closed, with the buffers emptied. The settings stay.
+    #[total]
+    fn reset(&mut self)
+        ensures { self.new ≡ specs.reset self.old }
+    {
+        let shift = win_shift(self.rx_buffer.capacity());
+        self.state = State::Closed;
+        self.timer = Timer::Idle(None);
+        self.rtte = rtte_new();
+        self.assembler.clear();
+        self.tx_buffer.clear();
+        self.rx_buffer.clear();
+        self.rx_fin_received = false;
+        self.listen_addr = None;
+        self.listen_port = 0;
+        self.tuple = None;
+        self.local_seq_no = 0;
+        self.remote_seq_no = 0;
+        self.remote_last_seq = 0;
+        self.remote_last_ack = None;
+        self.remote_last_win = 0;
+        self.remote_win_len = 0;
+        self.remote_win_scale = None;
+        self.remote_win_shift = shift;
+        self.remote_mss = DEFAULT_MSS;
+        self.remote_last_ts = None;
+        self.ack_delay_timer = AckDelayTimer::AckIdle;
+        self.challenge_ack_timer = 0;
+    }
+
+    #[total]
+    pub fn state(&self) -> State
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+
+    #[total]
+    pub fn is_listening(&self) -> bool
+        ensures { result ≡ specs.is_listening self.now.state }
+    {
+        match self.state {
+            State::Listen => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ specs.is_open self.now.state }
+    {
+        match self.state {
+            State::Closed => false,
+            State::TimeWait => false,
+            _ => true,
+        }
+    }
+
+    #[total]
+    pub fn is_active(&self) -> bool
+        ensures { result ≡ specs.is_active self.now.state }
+    {
+        match self.state {
+            State::Closed => false,
+            State::TimeWait => false,
+            State::Listen => false,
+            _ => true,
+        }
+    }
+
+    #[total]
+    pub fn may_send(&self) -> bool
+        ensures { result ≡ specs.may_send self.now.state }
+    {
+        match self.state {
+            State::Established => true,
+            State::CloseWait => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    pub fn may_recv(&self) -> bool
+        ensures { result ≡ specs.may_recv self.now }
+    {
+        match self.state {
+            State::Established => true,
+            State::FinWait1 => true,
+            State::FinWait2 => true,
+            _ => !self.rx_buffer.is_empty(),
+        }
+    }
+
+    #[total]
+    pub fn can_send(&self) -> bool
+        ensures { result ≡ (specs.may_send self.now.state && not (eqb (window self.now.tx) 0)) }
+    {
+        self.may_send() && !self.tx_buffer.is_full()
+    }
+
+    #[total]
+    pub fn can_recv(&self) -> bool
+        ensures { result ≡ not (eqb self.now.rx.length 0) }
+    {
+        !self.rx_buffer.is_empty()
+    }
+
+    #[total]
+    pub fn recv_capacity(&self) -> usize
+        ensures { result ≡ capacity self.now.rx }
+    {
+        self.rx_buffer.capacity()
+    }
+
+    #[total]
+    pub fn send_capacity(&self) -> usize
+        ensures { result ≡ capacity self.now.tx }
+    {
+        self.tx_buffer.capacity()
+    }
+
+    #[total]
+    pub fn send_queue(&self) -> usize
+        ensures { result ≡ self.now.tx.length }
+    {
+        self.tx_buffer.len()
+    }
+
+    #[total]
+    pub fn recv_queue(&self) -> usize
+        ensures { result ≡ self.now.rx.length }
+    {
+        self.rx_buffer.len()
+    }
+
+    #[total]
+    pub fn tuple(&self) -> Option<Tuple>
+        ensures { result ≡ self.now.tuple }
+    {
+        self.tuple
+    }
+
+    #[total]
+    pub fn set_timeout(&mut self, duration: Option<u64>)
+        ensures { self.new ≡ specs.with_timeout self.old duration }
+    {
+        self.timeout = duration;
+    }
+
+    #[total]
+    pub fn set_ack_delay(&mut self, duration: Option<u64>)
+        ensures { self.new ≡ specs.with_ack_delay self.old duration }
+    {
+        self.ack_delay = duration;
+    }
+
+    #[total]
+    pub fn set_nagle_enabled(&mut self, enabled: bool)
+        ensures { self.new ≡ specs.with_nagle self.old enabled }
+    {
+        self.nagle = enabled;
+    }
+
+    #[total]
+    pub fn set_keep_alive(&mut self, interval: Option<u64>)
+        ensures { self.new ≡ specs.with_keep_alive self.old interval }
+    {
+        self.keep_alive = interval;
+        if interval.is_some() {
+            self.timer = self.timer.set_keep_alive();
+        }
+    }
+
+    /// For `Some(0)`, this leaves the socket as it is, and gives false.
+    #[total]
+    pub fn set_hop_limit(&mut self, hop_limit: Option<u8>) -> bool
+        ensures { (self.new, result) ≡ specs.with_hop_limit self.old hop_limit }
+    {
+        match hop_limit {
+            Some(0) => false,
+            _ => {
+                self.hop_limit = hop_limit;
+                true
+            }
+        }
+    }
+
+    /// Waits for a connection on the port, and the address if one is given.
+    #[total]
+    pub fn listen(&mut self, addr: Option<IpAddress>, port: u16) -> Result<(), ListenError>
+        ensures { (self.new, result) ≡ specs.listen self.old addr port }
+    {
+        if port == 0 {
+            return Err(ListenError::ListenUnaddressable);
+        }
+        if self.is_open() {
+            let same = match (self.listen_addr, addr) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same_addr(a, b),
+                _ => false,
+            };
+            if self.is_listening() && same && self.listen_port == port {
+                return Ok(());
+            }
+            return Err(ListenError::ListenInvalidState);
+        }
+        self.reset();
+        self.listen_addr = addr;
+        self.listen_port = port;
+        self.tuple = None;
+        self.state = State::Listen;
+        Ok(())
+    }
+
+    /// Opens a connection. `source` is the address that the interface would send from to `remote_addr`, and `iss`
+    /// the initial sequence number, which the crate takes from its random numbers.
+    #[total]
+    pub fn connect(
+        &mut self,
+        remote_addr: IpAddress,
+        remote_port: u16,
+        local_addr: Option<IpAddress>,
+        local_port: u16,
+        source: Option<IpAddress>,
+        iss: u32,
+    ) -> Result<(), ConnectError>
+        ensures {
+            (self.new, result) ≡ specs.connect self.old remote_addr remote_port local_addr local_port source iss
+        }
+    {
+        if self.is_open() {
+            return Err(ConnectError::ConnectInvalidState);
+        }
+        if remote_port == 0 || is_unspecified(remote_addr) {
+            return Err(ConnectError::ConnectUnaddressable);
+        }
+        if local_port == 0 {
+            return Err(ConnectError::ConnectUnaddressable);
+        }
+        let local = match local_addr {
+            Some(a) => {
+                if is_unspecified(a) {
+                    return Err(ConnectError::ConnectUnaddressable);
+                }
+                a
+            }
+            None => match source {
+                Some(a) => a,
+                None => return Err(ConnectError::ConnectUnaddressable),
+            },
+        };
+        if !same_version(local, remote_addr) {
+            return Err(ConnectError::ConnectUnaddressable);
+        }
+        self.reset();
+        self.tuple = Some(Tuple { local_addr: local, local_port, remote_addr, remote_port });
+        self.state = State::SynSent;
+        self.local_seq_no = iss;
+        self.remote_last_seq = iss;
+        Ok(())
+    }
+
+    /// Closes this side: a FIN goes out after the data that is queued.
+    #[total]
+    pub fn close(&mut self)
+        ensures { self.new ≡ specs.close self.old }
+    {
+        match self.state {
+            State::Listen => self.state = State::Closed,
+            State::SynSent => self.state = State::Closed,
+            State::SynReceived => self.state = State::FinWait1,
+            State::Established => self.state = State::FinWait1,
+            State::CloseWait => self.state = State::LastAck,
+            _ => {}
+        }
+    }
+
+    /// Ends the connection with a reset.
+    #[total]
+    pub fn abort(&mut self)
+        ensures { self.new ≡ specs.abort self.old }
+    {
+        self.state = State::Closed;
+    }
+
+    /// Queues as much of `data` as fits in the send buffer, and gives how much that was.
+    #[total]
+    pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError>
+        ensures { (self.new, result) ≡ specs.send_slice self.old data.now }
+    {
+        if !self.may_send() {
+            return Err(SendError::SendInvalidState);
+        }
+        let old_length = self.tx_buffer.len();
+        let size = self.tx_buffer.enqueue_slice(data);
+        if size > 0 {
+            if old_length == 0 {
+                self.remote_last_ts = None;
+            }
+            if self.remote_win_len == 0 && self.timer.is_idle() {
+                let delay = self.rtte.retransmission_timeout();
+                self.timer = Timer::ZeroWindowProbe(later(0, delay), delay);
+            }
+        }
+        Ok(size)
+    }
+
+    #[total]
+    fn recv_error(&self) -> Option<RecvError>
+        ensures { result ≡ specs.recv_error self.now }
+    {
+        if !self.may_recv() {
+            if self.rx_fin_received {
+                return Some(RecvError::Finished);
+            }
+            return Some(RecvError::RecvInvalidState);
+        }
+        None
+    }
+
+    /// Takes as many bytes as `data` holds from the receive buffer, and gives how many that was.
+    #[total]
+    pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError>
+        ensures { (self.new, data.new, result) ≡ specs.recv_slice self.old data.old }
+    {
+        match self.recv_error() {
+            Some(e) => return Err(e),
+            None => {}
+        }
+        let size = self.rx_buffer.dequeue_slice(data);
+        self.remote_seq_no = seq_add(self.remote_seq_no, size);
+        Ok(size)
+    }
+
+    /// Copies the bytes at the front of the receive buffer into `data`, and leaves them there.
+    #[total]
+    pub fn peek_slice(&self, data: &mut [u8]) -> usize
+        ensures { (data.new, result) ≡ read_allocated self.now.rx 0 data.old }
+    {
+        self.rx_buffer.read_allocated(0, data)
+    }
+}
+
+// ---- Incoming segments
+
+/// What the check of the window decided: stop with a reply or none, or take `len` bytes of the payload from `start`,
+/// at `offset` from the end of the data in order.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Admit {
+    Stop(Option<Outgoing>),
+    Take(usize, usize, usize),
+}
+
+/// What the acknowledgment covers: bytes of the send buffer, whether it covers our FIN, and whether all that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Acked {
+    pub len: usize,
+    pub of_fin: bool,
+    pub all: bool,
+}
+
+impl Model for Acked {
+    ghost Value = { specs.Acked };
+    ghost Acked = { λ len of_fin all. record { len = len; of_fin = of_fin; all = all } };
+}
+
+#[total]
+fn blank(src_port: u16, dst_port: u16) -> TcpRepr
+    ensures { result ≡ specs.blank src_port dst_port }
+{
+    TcpRepr {
+        src_port,
+        dst_port,
+        control: Control::None,
+        seq_number: 0,
+        ack_number: None,
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+    }
+}
+
+/// The crate's `rst_reply`: a reset for a segment that no socket wants.
+#[total]
+pub fn rst_reply(src: IpAddress, dst: IpAddress, repr: &TcpRepr, payload_len: usize) -> Outgoing
+    ensures { result ≡ specs.rst_reply src dst repr.now payload_len }
+{
+    let mut reply = blank(repr.dst_port, repr.src_port);
+    reply.control = Control::Rst;
+    reply.seq_number = match repr.ack_number {
+        Some(a) => a,
+        None => 0,
+    };
+    let syn = match repr.control {
+        Control::Syn => true,
+        _ => false,
+    };
+    if syn && repr.ack_number.is_none() {
+        reply.ack_number = Some(seq_add(repr.seq_number, smaller(payload_len, 2147483646) + 1));
+    }
+    Outgoing { src_addr: dst, dst_addr: src, hop_limit: 64, repr: reply, payload: Vec::new() }
+}
+
+#[total]
+fn is_control(c: Control, d: Control) -> bool
+    ensures { result ≡ specs.control_eq c d }
+{
+    match (c, d) {
+        (Control::None, Control::None) => true,
+        (Control::Psh, Control::Psh) => true,
+        (Control::Syn, Control::Syn) => true,
+        (Control::Fin, Control::Fin) => true,
+        (Control::Rst, Control::Rst) => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn or_else(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)>
+    ensures { result ≡ specs.or_else a b }
+{
+    match a {
+        Some(x) => Some(x),
+        None => b,
+    }
+}
+
+#[total]
+fn is_time_wait(state: State) -> bool
+    ensures { result ≡ specs.is_time_wait state }
+{
+    match state {
+        State::TimeWait => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn plain_or_fin(c: Control) -> bool
+    ensures { result ≡ specs.plain_or_fin c }
+{
+    match c {
+        Control::None => true,
+        Control::Psh => true,
+        Control::Fin => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn in_window(ws: u32, we: u32, ss: u32, se: u32) -> bool
+    ensures { result ≡ specs.in_window ws we ss se }
+{
+    if ss == se && se == seq_sub(ws, 1) {
+        false
+    } else if ss == se && ws == we {
+        ws == ss
+    } else if ss == se {
+        seq_le(ws, ss) && seq_lt(ss, we)
+    } else if ws == we {
+        false
+    } else {
+        (seq_le(ws, ss) && seq_lt(ss, we)) || (seq_lt(ws, se) && seq_le(se, we))
+    }
+}
+
+#[total]
+fn scale_of(c: Control, scale: Option<u8>) -> u8
+    ensures { result ≡ specs.scale_of c scale }
+{
+    match c {
+        Control::Syn => 0,
+        _ => match scale {
+            Some(k) => k,
+            None => 0,
+        },
+    }
+}
+
+#[total]
+fn dup_of(last: Option<u32>, payload_len: usize, ack: u32, remote_last_seq: u32, update: bool) -> bool
+    ensures { result ≡ specs.dup_of last payload_len ack remote_last_seq update }
+{
+    match last {
+        Some(l) => payload_len == 0 && l == ack && seq_lt(ack, remote_last_seq) && !update,
+        None => false,
+    }
+}
+
+#[total]
+fn retimed(t: Timer, now: u64, acked: Acked, rto: u64, keep_alive: Option<u64>) -> Timer
+    ensures { result ≡ specs.retimed t now acked rto keep_alive }
+{
+    match t {
+        Timer::Retransmit(at) => {
+            if acked.all {
+                Timer::Idle(time_of(now, keep_alive))
+            } else if acked.len > 0 {
+                Timer::Retransmit(at).set_for_retransmit(now, rto)
+            } else {
+                Timer::Retransmit(at)
+            }
+        }
+        Timer::FastRetransmit => {
+            if acked.all {
+                Timer::Idle(time_of(now, keep_alive))
+            } else if acked.len > 0 {
+                Timer::FastRetransmit.set_for_retransmit(now, rto)
+            } else {
+                Timer::FastRetransmit
+            }
+        }
+        Timer::Idle(_) => Timer::Idle(time_of(now, keep_alive)),
+        other => other,
+    }
+}
+
+#[total]
+fn quash(c: Control) -> Control
+    ensures { result ≡ specs.quash c }
+{
+    match c {
+        Control::Psh => Control::None,
+        other => other,
+    }
+}
+
+#[total]
+fn fin_held(c: Control, window_start: u32, seq: u32) -> Control
+    ensures { result ≡ specs.fin_held c window_start seq }
+{
+    if is_control(c, Control::Fin) && seq_lt(window_start, seq) { Control::None } else { c }
+}
+
+impl Socket {
+    /// The window to advertise: the free space of the receive buffer, shifted.
+    #[total]
+    fn scaled_window(&self) -> u16
+        ensures { result ≡ specs.scaled_window self.now }
+    {
+        clamp16(unshifted(self.rx_buffer.window(), self.remote_win_shift))
+    }
+
+    /// The next sequence number expected: after the data in the receive buffer.
+    #[total]
+    fn next_ack(&self) -> u32
+        ensures { result ≡ specs.next_ack self.now }
+    {
+        seq_add(self.remote_seq_no, self.rx_buffer.len())
+    }
+
+    /// The `n`th block of the assembler, as sequence numbers after `ack`, if it holds `last`.
+    #[total]
+    fn holding_at(&self, ack: u32, last: u32, n: usize) -> Option<(u32, u32)>
+        requires { n < 4 }
+        ensures { result ≡ specs.holding_at self.now.assembler ack last n }
+    {
+        match self.assembler.data_range(n) {
+            Some((left, right)) => {
+                let l = seq_add(ack, left);
+                let r = seq_add(ack, right);
+                if seq_le(l, last) && seq_ge(r, last) { Some((l, r)) } else { None }
+            }
+            None => None,
+        }
+    }
+
+    /// The `n`th block of the assembler, as sequence numbers after `ack`.
+    #[total]
+    fn block_at(&self, ack: u32, n: usize) -> Option<(u32, u32)>
+        requires { n < 4 }
+        ensures { result ≡ specs.block_at self.now.assembler ack n }
+    {
+        match self.assembler.data_range(n) {
+            Some((left, right)) => Some((seq_add(ack, left), seq_add(ack, right))),
+            None => None,
+        }
+    }
+
+    /// The SACK block that holds the last segment, or else the first.
+    #[total]
+    fn sack_block(&self, ack: u32) -> Option<(u32, u32)>
+        ensures { result ≡ specs.sack_block self.now ack }
+    {
+        let held = match self.local_rx_last_seq {
+            Some(last) => or_else(
+                self.holding_at(ack, last, 0),
+                or_else(self.holding_at(ack, last, 1), or_else(self.holding_at(ack, last, 2), self.holding_at(ack, last, 3))),
+            ),
+            None => None,
+        };
+        or_else(held, or_else(self.block_at(ack, 0), or_else(self.block_at(ack, 1), or_else(self.block_at(ack, 2), self.block_at(ack, 3)))))
+    }
+
+    /// The crate's `ack_reply`.
+    #[total]
+    fn ack_reply(&mut self, src: IpAddress, dst: IpAddress, repr: &TcpRepr) -> Outgoing
+        ensures { (self.new, result) ≡ specs.ack_reply self.old src dst repr.now }
+    {
+        let mut reply = blank(repr.dst_port, repr.src_port);
+        reply.seq_number = self.remote_last_seq;
+        let ack = self.next_ack();
+        reply.ack_number = Some(ack);
+        self.remote_last_ack = Some(ack);
+        reply.window_len = self.scaled_window();
+        self.remote_last_win = reply.window_len;
+        if self.remote_has_sack {
+            reply.sack_ranges = [self.sack_block(ack), None, None];
+        }
+        Outgoing { src_addr: dst, dst_addr: src, hop_limit: 64, repr: reply, payload: Vec::new() }
+    }
+
+    /// The crate's `challenge_ack_reply`, at most one a second.
+    #[total]
+    fn challenge_ack_reply(&mut self, now: u64, src: IpAddress, dst: IpAddress, repr: &TcpRepr) -> Option<Outgoing>
+        ensures { (self.new, result) ≡ specs.challenge_ack_reply self.old now src dst repr.now }
+    {
+        if now < self.challenge_ack_timer {
+            return None;
+        }
+        self.challenge_ack_timer = later(now, 1000000);
+        Some(self.ack_reply(src, dst, repr))
+    }
+
+    /// Whether this socket takes the segment: the crate's `accepts`.
+    #[total]
+    pub fn accepts(&self, src: IpAddress, dst: IpAddress, repr: &TcpRepr) -> bool
+        ensures { result ≡ specs.accepts self.now src dst repr.now }
+    {
+        match self.state {
+            State::Closed => return false,
+            _ => {}
+        }
+        let rst = is_control(repr.control, Control::Rst);
+        match self.state {
+            State::Listen => {
+                if repr.ack_number.is_some() || rst {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        match self.tuple {
+            Some(t) => {
+                same_addr(dst, t.local_addr) && repr.dst_port == t.local_port && same_addr(src, t.remote_addr)
+                    && repr.src_port == t.remote_port
+            }
+            None => {
+                let addr_ok = match self.listen_addr {
+                    Some(a) => same_addr(dst, a),
+                    None => true,
+                };
+                addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_port
+            }
+        }
+    }
+
+    #[total]
+    fn sent_syn(&self) -> bool
+        ensures { result ≡ specs.sent_syn self.now.state }
+    {
+        match self.state {
+            State::SynSent => true,
+            State::SynReceived => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    fn sent_fin(&self) -> bool
+        ensures { result ≡ specs.sent_fin self.now.state }
+    {
+        match self.state {
+            State::FinWait1 => true,
+            State::LastAck => true,
+            State::Closing => true,
+            _ => false,
+        }
+    }
+
+    /// The first check of `process`: the reset and the acknowledgment number. `Some` stops with that reply.
+    #[total]
+    fn check_ack(&mut self, now: u64, src: IpAddress, dst: IpAddress, repr: &TcpRepr, payload_len: usize)
+        -> Option<Option<Outgoing>>
+        ensures { (self.new, result) ≡ specs.check_ack self.old now src dst repr.now payload_len }
+    {
+        let syn_ack = seq_add(self.local_seq_no, 1);
+        match (self.state, repr.control, repr.ack_number) {
+            (State::SynSent, Control::Rst, None) => Some(None),
+            (State::SynSent, Control::Rst, Some(a)) => if a != syn_ack { Some(None) } else { None },
+            (_, Control::Rst, _) => None,
+            (State::Listen, _, None) => None,
+            (State::Listen, _, Some(_)) => Some(None),
+            (State::SynSent, Control::Syn, Some(a)) => {
+                if a != syn_ack { Some(Some(rst_reply(src, dst, repr, payload_len))) } else { None }
+            }
+            (State::SynSent, Control::Syn, None) => None,
+            (State::SynSent, Control::None, Some(a)) => {
+                if a == syn_ack { Some(None) } else { Some(Some(rst_reply(src, dst, repr, payload_len))) }
+            }
+            (State::SynSent, _, _) => Some(None),
+            (_, _, None) => Some(None),
+            (State::SynReceived, _, Some(a)) => {
+                if a != syn_ack { Some(Some(rst_reply(src, dst, repr, payload_len))) } else { None }
+            }
+            (_, _, Some(a)) => {
+                let syn_len: usize = if self.sent_syn() { 1 } else { 0 };
+                let fin_len: usize = if self.sent_fin() { 1 } else { 0 };
+                let control_len = syn_len + fin_len;
+                let unacknowledged = self.tx_buffer.len() + control_len;
+                let ack_min = if self.sent_syn() { seq_add(self.local_seq_no, 1) } else { self.local_seq_no };
+                let ack_max = seq_add(self.local_seq_no, unacknowledged);
+                if seq_lt(a, ack_min) {
+                    return Some(None);
+                }
+                if seq_gt(a, ack_max) {
+                    return Some(self.challenge_ack_reply(now, src, dst, repr));
+                }
+                None
+            }
+        }
+    }
+
+    /// The right edge of the window that was advertised last.
+    #[total]
+    fn window_end(&self) -> u32
+        ensures { result ≡ specs.window_end self.now }
+    {
+        match self.remote_last_ack {
+            Some(last_ack) => seq_add(last_ack, shifted(self.remote_last_win, self.remote_win_shift)),
+            None => self.next_ack(),
+        }
+    }
+
+    /// The second check of `process`: whether the segment is in the window, and which part of its payload to take.
+    #[total]
+    fn admit(&mut self, now: u64, src: IpAddress, dst: IpAddress, repr: &TcpRepr, payload_len: usize) -> Admit
+        ensures { (self.new, result) ≡ specs.admit self.old now src dst repr.now payload_len }
+    {
+        match self.state {
+            State::Listen => return Admit::Take(0, 0, 0),
+            State::SynSent => return Admit::Take(0, 0, 0),
+            _ => {}
+        }
+        let window_start = self.next_ack();
+        let window_end = self.window_end();
+        let segment_start = repr.seq_number;
+        let segment_end = seq_add(repr.seq_number, payload_len);
+        if in_window(window_start, window_end, segment_start, segment_end) {
+            let overlap_start = seq_max(window_start, segment_start);
+            let overlap_end = seq_min(window_end, segment_end);
+            self.local_rx_last_seq = Some(repr.seq_number);
+            let start = smaller(seq_diff(overlap_start, segment_start), payload_len);
+            let len = smaller(seq_diff(overlap_end, overlap_start), payload_len - start);
+            return Admit::Take(start, len, seq_diff(overlap_start, window_start));
+        }
+        if is_control(repr.control, Control::Rst) {
+            return Admit::Stop(None);
+        }
+        if is_time_wait(self.state) {
+            self.timer = Timer::CloseAt(later(now, CLOSE_DELAY));
+        }
+        self.refused(now, src, dst, repr, payload_len)
+    }
+
+    #[total]
+    fn refused(&mut self, now: u64, src: IpAddress, dst: IpAddress, repr: &TcpRepr, payload_len: usize) -> Admit
+        ensures { (self.new, result) ≡ specs.refused self.old now src dst repr.now payload_len }
+    {
+        if payload_len > 0 && plain_or_fin(repr.control) {
+            return Admit::Stop(Some(self.ack_reply(src, dst, repr)));
+        }
+        Admit::Stop(self.challenge_ack_reply(now, src, dst, repr))
+    }
+
+    /// What the acknowledgment number covers.
+    #[total]
+    fn acked(&self, repr: &TcpRepr) -> Acked
+        ensures { result ≡ specs.acked self.now repr.now }
+    {
+        let mut out = Acked { len: 0, of_fin: false, all: false };
+        if is_control(repr.control, Control::Rst) {
+            return out;
+        }
+        match repr.ack_number {
+            Some(a) => {
+                let start = seq_add(self.local_seq_no, if self.sent_syn() { 1 } else { 0 });
+                if seq_ge(a, start) {
+                    out.len = seq_diff(a, start);
+                    if self.sent_fin() && self.tx_buffer.len() + 1 == out.len {
+                        out.len = out.len - 1;
+                        out.of_fin = true;
+                    }
+                    out.all = seq_le(self.remote_last_seq, a);
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    #[total]
+    fn take_mss(&mut self, repr: &TcpRepr)
+        ensures { self.new ≡ specs.take_mss self.old repr.now }
+    {
+        match repr.max_seg_size {
+            Some(m) => {
+                if m != 0 {
+                    self.remote_mss = if (m as usize) < MIN_REMOTE_MSS { MIN_REMOTE_MSS } else { m as usize };
+                }
+            }
+            None => {}
+        }
+    }
+
+    #[total]
+    fn take_options(&mut self, repr: &TcpRepr)
+        ensures { self.new ≡ specs.take_options self.old repr.now }
+    {
+        self.remote_has_sack = repr.sack_permitted;
+        self.remote_win_scale = repr.window_scale;
+        if repr.window_scale.is_none() {
+            self.remote_win_shift = 0;
+        }
+    }
+
+    #[total]
+    fn fin_received(&mut self)
+        ensures { self.new ≡ specs.fin_received self.old }
+    {
+        self.remote_seq_no = seq_add(self.remote_seq_no, 1);
+        self.rx_fin_received = true;
+    }
+
+    /// The change of state. `Some` stops with that reply.
+    #[total]
+    fn transition(&mut self, now: u64, iss: u32, src: IpAddress, dst: IpAddress, repr: &TcpRepr, control: Control,
+                  acked: Acked) -> Option<Option<Outgoing>>
+        ensures { (self.new, result) ≡ specs.transition self.old now iss src dst repr.now control acked }
+    {
+        match (self.state, control) {
+            (State::Listen, Control::Rst) => Some(None),
+            (State::SynReceived, Control::Rst) => {
+                if self.listen_port != 0 {
+                    self.tuple = None;
+                    self.state = State::Listen;
+                } else {
+                    self.state = State::Closed;
+                    self.tuple = None;
+                }
+                Some(None)
+            }
+            (_, Control::Rst) => {
+                self.state = State::Closed;
+                self.tuple = None;
+                Some(None)
+            }
+            (State::Listen, Control::Syn) => {
+                self.take_mss(repr);
+                self.tuple = Some(Tuple {
+                    local_addr: dst,
+                    local_port: repr.dst_port,
+                    remote_addr: src,
+                    remote_port: repr.src_port,
+                });
+                self.local_seq_no = iss;
+                self.remote_seq_no = seq_add(repr.seq_number, 1);
+                self.remote_last_seq = iss;
+                self.take_options(repr);
+                self.state = State::SynReceived;
+                self.timer = Timer::Idle(time_of(now, self.keep_alive));
+                None
+            }
+            (State::SynReceived, Control::None) => {
+                self.state = State::Established;
+                None
+            }
+            (State::SynReceived, Control::Fin) => {
+                self.fin_received();
+                self.state = State::CloseWait;
+                None
+            }
+            (State::SynSent, Control::Syn) => {
+                self.take_mss(repr);
+                self.remote_seq_no = seq_add(repr.seq_number, 1);
+                self.remote_last_seq = seq_add(self.local_seq_no, 1);
+                self.remote_last_ack = Some(repr.seq_number);
+                self.take_options(repr);
+                self.state = if repr.ack_number.is_some() { State::Established } else { State::SynReceived };
+                None
+            }
+            (State::Established, Control::None) => None,
+            (State::Established, Control::Fin) => {
+                self.fin_received();
+                self.state = State::CloseWait;
+                None
+            }
+            (State::FinWait1, Control::None) => {
+                if acked.of_fin {
+                    self.state = State::FinWait2;
+                }
+                None
+            }
+            (State::FinWait1, Control::Fin) => {
+                self.fin_received();
+                if acked.of_fin {
+                    self.state = State::TimeWait;
+                    self.timer = Timer::CloseAt(later(now, CLOSE_DELAY));
+                } else {
+                    self.state = State::Closing;
+                }
+                None
+            }
+            (State::FinWait2, Control::None) => None,
+            (State::FinWait2, Control::Fin) => {
+                self.fin_received();
+                self.state = State::TimeWait;
+                self.timer = Timer::CloseAt(later(now, CLOSE_DELAY));
+                None
+            }
+            (State::Closing, Control::None) => {
+                if acked.of_fin {
+                    self.state = State::TimeWait;
+                    self.timer = Timer::CloseAt(later(now, CLOSE_DELAY));
+                }
+                None
+            }
+            (State::CloseWait, Control::None) => None,
+            (State::LastAck, Control::None) => {
+                if acked.of_fin {
+                    self.state = State::Closed;
+                    self.tuple = None;
+                    None
+                } else if acked.len == 0 {
+                    Some(self.challenge_ack_reply(now, src, dst, repr))
+                } else {
+                    None
+                }
+            }
+            _ => Some(None),
+        }
+    }
+
+    #[total]
+    fn windowed(&mut self, now: u64, repr: &TcpRepr, acked: Acked)
+        ensures { self.new ≡ specs.windowed self.old now repr.now acked }
+    {
+        self.remote_last_ts = Some(now);
+        self.remote_win_len = shifted(repr.window_len, scale_of(repr.control, self.remote_win_scale));
+        if acked.len > 0 {
+            self.tx_buffer.dequeue_allocated(acked.len);
+        }
+    }
+
+    #[total]
+    fn counted(&mut self, now: u64, ack: u32, dup: bool)
+        ensures { self.new ≡ specs.counted self.old now ack dup 0 }
+    {
+        if dup {
+            let d = if self.local_rx_dup_acks == 255 { 255 } else { self.local_rx_dup_acks + 1 };
+            self.local_rx_dup_acks = d;
+            if d == 3 {
+                self.timer = Timer::FastRetransmit;
+            }
+        } else {
+            self.local_rx_dup_acks = 0;
+            self.local_rx_last_ack = Some(ack);
+            self.rtte.on_ack(now, ack);
+        }
+    }
+
+    #[total]
+    fn moved_to(&mut self, ack: u32)
+        ensures { self.new ≡ specs.moved_to self.old ack }
+    {
+        self.local_seq_no = ack;
+        if seq_lt(self.remote_last_seq, ack) {
+            self.remote_last_seq = ack;
+        }
+    }
+
+    #[total]
+    fn acks(&mut self, ack_number: Option<u32>, now: u64, payload_len: usize, update: bool)
+        ensures { self.new ≡ specs.acks self.old ack_number now payload_len update }
+    {
+        match ack_number {
+            Some(a) => {
+                let dup = dup_of(self.local_rx_last_ack, payload_len, a, self.remote_last_seq, update);
+                self.counted(now, a, dup);
+                self.moved_to(a);
+            }
+            None => {}
+        }
+    }
+
+    #[total]
+    fn timers(&mut self, now: u64, acked: Acked)
+        ensures { self.new ≡ specs.timers self.old now acked }
+    {
+        let rto = self.rtte.retransmission_timeout();
+        let t1 = retimed(self.timer, now, acked, rto, self.keep_alive);
+        let t2 = self.probed(t1, now, acked, rto);
+        self.timer = self.unprobed(t2, now);
+    }
+
+    #[total]
+    fn probed(&self, t: Timer, now: u64, acked: Acked, rto: u64) -> Timer
+        ensures { result ≡ specs.probed self.now t now acked rto }
+    {
+        if self.remote_win_len == 0 && !self.tx_buffer.is_empty() && (t.is_idle() || acked.len > 0) {
+            Timer::ZeroWindowProbe(later(now, rto), rto)
+        } else {
+            t
+        }
+    }
+
+    #[total]
+    fn unprobed(&self, t: Timer, now: u64) -> Timer
+        ensures { result ≡ specs.unprobed self.now t now }
+    {
+        if self.remote_win_len != 0 && t.is_zero_window_probe() {
+            Timer::Idle(time_of(now, self.keep_alive))
+        } else {
+            t
+        }
+    }
+
+    /// The window, the acknowledgment and the timers, after the change of state.
+    #[total]
+    fn take_ack(&mut self, now: u64, repr: &TcpRepr, payload_len: usize, acked: Acked)
+        ensures { self.new ≡ specs.take_ack self.old now repr.now payload_len acked }
+    {
+        let update = shifted(repr.window_len, scale_of(repr.control, self.remote_win_scale)) != self.remote_win_len;
+        self.windowed(now, repr, acked);
+        self.acks(repr.ack_number, now, payload_len, update);
+        self.timers(now, acked);
+    }
+
+    #[total]
+    fn ack_to_transmit(&self) -> bool
+        ensures { result ≡ specs.ack_to_transmit self.now }
+    {
+        match self.remote_last_ack {
+            Some(last) => seq_lt(last, self.next_ack()),
+            None => false,
+        }
+    }
+
+    #[total]
+    fn immediate_ack_to_transmit(&self) -> bool
+        ensures { result ≡ specs.immediate_ack_to_transmit self.now }
+    {
+        match self.remote_last_ack {
+            Some(last) => seq_lt(seq_add(last, self.remote_mss), self.next_ack()),
+            None => false,
+        }
+    }
+
+    #[total]
+    fn next_delay(&self, t: AckDelayTimer, delay: u64, now: u64) -> AckDelayTimer
+        ensures { result ≡ specs.next_delay self.now t delay now }
+    {
+        match t {
+            AckDelayTimer::AckIdle => AckDelayTimer::AckWaiting(later(now, delay)),
+            AckDelayTimer::AckWaiting(w) => {
+                if self.immediate_ack_to_transmit() { AckDelayTimer::AckImmediate } else { AckDelayTimer::AckWaiting(w) }
+            }
+            AckDelayTimer::AckImmediate => AckDelayTimer::AckImmediate,
+        }
+    }
+
+    #[total]
+    fn delayed(&mut self, now: u64)
+        ensures { self.new ≡ specs.delayed self.old now }
+    {
+        match self.ack_delay {
+            Some(d) => {
+                if self.ack_to_transmit() {
+                    self.ack_delay_timer = self.next_delay(self.ack_delay_timer, d, now);
+                }
+            }
+            None => {}
+        }
+    }
+
+    #[total]
+    fn replied(&mut self, was_empty: bool, src: IpAddress, dst: IpAddress, repr: &TcpRepr) -> Option<Outgoing>
+        ensures { (self.new, result) ≡ specs.replied self.old was_empty src dst repr.now }
+    {
+        if !self.assembler.is_empty() || !was_empty {
+            Some(self.ack_reply(src, dst, repr))
+        } else {
+            None
+        }
+    }
+
+    /// The payload goes into the receive buffer, through the assembler.
+    #[total]
+    fn take_data(&mut self, now: u64, src: IpAddress, dst: IpAddress, repr: &TcpRepr, payload: &[u8], start: usize,
+                 len: usize, offset: usize) -> Option<Outgoing>
+        requires { start + len ≤ length payload.now }
+        ensures { (self.new, result) ≡ specs.take_data self.old now src dst repr.now payload.now start len offset }
+    {
+        if len == 0 {
+            return None;
+        }
+        let was_empty = self.assembler.is_empty();
+        let contig_len = match self.assembler.add_then_remove_front(offset, len) {
+            Some(n) => n,
+            None => return None,
+        };
+        let _written = self.rx_buffer.write_unallocated(offset, &payload[start..start + len]);
+        if contig_len != 0 {
+            self.rx_buffer.enqueue_unallocated(contig_len);
+        }
+        self.delayed(now);
+        self.replied(was_empty, src, dst, repr)
+    }
+
+    /// Takes a segment that `accepts` said is for this socket, and gives the reply, if there is one. `iss` is the
+    /// initial sequence number for a connection that this segment opens.
+    #[total]
+    pub fn process(&mut self, now: u64, iss: u32, src: IpAddress, dst: IpAddress, repr: &TcpRepr, payload: &[u8])
+        -> Option<Outgoing>
+        ensures { (self.new, result) ≡ specs.process self.old now iss src dst repr.now payload.now }
+    {
+        let payload_len = payload.len();
+        match self.check_ack(now, src, dst, repr, payload_len) {
+            Some(reply) => return reply,
+            None => {}
+        }
+        let window_start = self.next_ack();
+        let (start, len, offset) = match self.admit(now, src, dst, repr, payload_len) {
+            Admit::Stop(reply) => return reply,
+            Admit::Take(start, len, offset) => (start, len, offset),
+        };
+        let acked = self.acked(repr);
+        let control = fin_held(quash(repr.control), window_start, repr.seq_number);
+        match self.transition(now, iss, src, dst, repr, control, acked) {
+            Some(reply) => return reply,
+            None => {}
+        }
+        self.take_ack(now, repr, payload_len, acked);
+        self.take_data(now, src, dst, repr, payload, start, len, offset)
+    }
+}
+
+// ---- Outgoing segments
+
+/// When the socket wants to be polled again: the crate's `PollAt`, where `Now` is earliest and `Ingress` latest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum PollAt {
+    Now,
+    Time(u64),
+    Ingress,
+}
+
+#[total]
+fn earlier(a: PollAt, b: PollAt) -> PollAt
+    ensures { result ≡ specs.earlier a b }
+{
+    match (a, b) {
+        (PollAt::Now, _) => PollAt::Now,
+        (_, PollAt::Now) => PollAt::Now,
+        (PollAt::Time(x), PollAt::Time(y)) => PollAt::Time(if x < y { x } else { y }),
+        (PollAt::Time(x), PollAt::Ingress) => PollAt::Time(x),
+        (PollAt::Ingress, other) => other,
+    }
+}
+
+#[total]
+fn timer_poll_at(t: Timer) -> PollAt
+    ensures { result ≡ specs.timer_poll_at t }
+{
+    match t {
+        Timer::Idle(Some(at)) => PollAt::Time(at),
+        Timer::Idle(None) => PollAt::Ingress,
+        Timer::ZeroWindowProbe(at, _) => PollAt::Time(at),
+        Timer::Retransmit(at) => PollAt::Time(at),
+        Timer::FastRetransmit => PollAt::Now,
+        Timer::CloseAt(at) => PollAt::Time(at),
+    }
+}
+
+/// The length of the IP header from this address.
+#[total]
+fn ip_header_len(tuple: Option<Tuple>) -> usize
+    ensures { result ≡ specs.ip_header_len tuple }
+{
+    match tuple {
+        Some(t) => match t.local_addr {
+            IpAddress::Ipv4(_) => 20,
+            IpAddress::Ipv6(_) => 40,
+        },
+        None => 20,
+    }
+}
+
+#[total]
+fn control_len(c: Control) -> usize
+    ensures { result ≡ specs.control_len c }
+{
+    match c {
+        Control::Syn => 1,
+        Control::Fin => 1,
+        _ => 0,
+    }
+}
+
+/// The crate's `TcpRepr::is_empty`: no payload, and no flag but PSH.
+#[total]
+fn repr_is_empty(c: Control, payload_len: usize) -> bool
+    ensures { result ≡ specs.repr_is_empty c payload_len }
+{
+    if payload_len != 0 {
+        return false;
+    }
+    match c {
+        Control::None => true,
+        Control::Psh => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn wants_fin(state: State) -> bool
+    ensures { result ≡ specs.wants_fin state }
+{
+    match state {
+        State::FinWait1 => true,
+        State::Closing => true,
+        State::LastAck => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_syn_sent(state: State) -> bool
+    ensures { result ≡ specs.is_syn_sent state }
+{
+    match state {
+        State::SynSent => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_syn_state(state: State) -> bool
+    ensures { result ≡ specs.sent_syn state }
+{
+    match state {
+        State::SynSent => true,
+        State::SynReceived => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn sends_data(state: State) -> bool
+    ensures { result ≡ specs.sends_data state }
+{
+    match state {
+        State::Established => true,
+        State::FinWait1 => true,
+        State::Closing => true,
+        State::CloseWait => true,
+        State::LastAck => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn may_update_window(state: State) -> bool
+    ensures { result ≡ specs.may_update_window state }
+{
+    match state {
+        State::SynSent => true,
+        State::SynReceived => true,
+        State::Established => true,
+        State::FinWait1 => true,
+        State::FinWait2 => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_closed(state: State) -> bool
+    ensures { result ≡ specs.is_closed state }
+{
+    match state {
+        State::Closed => true,
+        _ => false,
+    }
+}
+
+/// The header of a segment for this connection, before the state decides its flags and payload.
+#[total]
+fn segment(src_port: u16, dst_port: u16, seq: u32, ack: u32, window: u16) -> TcpRepr
+    ensures { result ≡ specs.segment src_port dst_port seq ack window }
+{
+    let mut repr = blank(src_port, dst_port);
+    repr.seq_number = seq;
+    repr.ack_number = Some(ack);
+    repr.window_len = window;
+    repr
+}
+
+impl Socket {
+    #[total]
+    fn timed_out(&self, now: u64) -> bool
+        ensures { result ≡ specs.timed_out self.now now }
+    {
+        match (self.remote_last_ts, self.timeout) {
+            (Some(last), Some(timeout)) => now >= later(last, timeout),
+            _ => false,
+        }
+    }
+
+    /// The most that one segment carries, for an IP MTU of `ip_mtu`.
+    #[total]
+    fn effective_mss(&self, ip_mtu: usize) -> usize
+        ensures { result ≡ specs.effective_mss self.now ip_mtu }
+    {
+        smaller(less(less(ip_mtu, ip_header_len(self.tuple)), 20), self.remote_mss)
+    }
+
+    #[total]
+    fn seq_to_transmit(&self, ip_mtu: usize) -> bool
+        ensures { result ≡ specs.seq_to_transmit self.now ip_mtu }
+    {
+        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+            return true;
+        }
+        let data_in_flight = self.remote_last_seq != self.local_seq_no;
+        if is_syn_state(self.state) && !data_in_flight {
+            return true;
+        }
+        let max_send_seq = seq_add(self.local_seq_no, smaller(self.remote_win_len, self.tx_buffer.len()));
+        let max_send = if seq_ge(max_send_seq, self.remote_last_seq) { seq_diff(max_send_seq, self.remote_last_seq) } else { 0 };
+        let want_fin = wants_fin(self.state);
+        let can_send = max_send != 0
+            && !(self.nagle && data_in_flight && max_send < self.effective_mss(ip_mtu) && !want_fin);
+        let can_fin = want_fin && self.remote_last_seq == seq_add(self.local_seq_no, self.tx_buffer.len());
+        can_send || can_fin
+    }
+
+    #[total]
+    fn delayed_ack_expired(&self, now: u64) -> bool
+        ensures { result ≡ specs.delayed_ack_expired self.now now }
+    {
+        match self.ack_delay_timer {
+            AckDelayTimer::AckIdle => true,
+            AckDelayTimer::AckWaiting(t) => t <= now,
+            AckDelayTimer::AckImmediate => true,
+        }
+    }
+
+    #[total]
+    fn last_scaled_window(&self) -> Option<u16>
+        ensures { result ≡ specs.last_scaled_window self.now }
+    {
+        match self.remote_last_ack {
+            Some(last_ack) => {
+                let edge = seq_add(last_ack, shifted(self.remote_last_win, self.remote_win_shift));
+                Some(clamp16(unshifted(seq_diff(edge, self.next_ack()), self.remote_win_shift)))
+            }
+            None => None,
+        }
+    }
+
+    #[total]
+    fn window_to_update(&self) -> bool
+        ensures { result ≡ specs.window_to_update self.now }
+    {
+        if !may_update_window(self.state) {
+            return false;
+        }
+        let new_win = self.scaled_window();
+        match self.last_scaled_window() {
+            Some(last) => new_win > 0 && new_win / 2 >= last,
+            None => false,
+        }
+    }
+
+    /// Whether `dispatch` sends now.
+    #[total]
+    fn wants_to_send(&self, now: u64, ip_mtu: usize) -> bool
+        ensures { result ≡ specs.wants_to_send self.now now ip_mtu }
+    {
+        self.seq_to_transmit(ip_mtu)
+            || (self.ack_to_transmit() && self.delayed_ack_expired(now))
+            || self.window_to_update()
+            || is_closed(self.state)
+            || self.timer.should_keep_alive(now)
+            || self.timer.should_zero_window_probe(now)
+    }
+
+    /// The timeout and the retransmission timer, before `dispatch` decides.
+    #[total]
+    fn expire(&mut self, now: u64)
+        ensures { self.new ≡ specs.expire self.old now }
+    {
+        if self.remote_last_ts.is_none() {
+            self.remote_last_ts = Some(now);
+        }
+        if self.timed_out(now) {
+            self.state = State::Closed;
+        } else if self.timer.should_retransmit(now) {
+            if self.timer.is_retransmit() && !self.timer.should_retransmit_fast() {
+                self.remote_last_seq = self.local_seq_no;
+                self.rtte.on_rto();
+            } else {
+                self.pending_fast_retransmit = true;
+            }
+            self.timer = Timer::Idle(time_of(now, self.keep_alive));
+            self.rtte.on_retransmit();
+        }
+    }
+
+    /// The flags of a SYN.
+    #[total]
+    fn syn_segment(&self, repr: &mut TcpRepr)
+        ensures { repr.new ≡ specs.syn_segment self.now repr.old }
+    {
+        repr.control = Control::Syn;
+        repr.seq_number = self.local_seq_no;
+        repr.window_len = clamp16(self.rx_buffer.window());
+        if is_syn_sent(self.state) {
+            repr.ack_number = None;
+            repr.window_scale = Some(self.remote_win_shift);
+            repr.sack_permitted = true;
+        } else {
+            repr.sack_permitted = self.remote_has_sack;
+            repr.window_scale = match self.remote_win_scale {
+                Some(_) => Some(self.remote_win_shift),
+                None => None,
+            };
+        }
+    }
+
+    /// The data of a segment: the start in the send buffer, and how many bytes.
+    #[total]
+    fn data_part(&mut self, now: u64, ip_mtu: usize, repr: &mut TcpRepr) -> (usize, usize, bool)
+        ensures { (self.new, repr.new, result.0, result.1, result.2) ≡ specs.data_part self.old now ip_mtu repr.old }
+    {
+        let mss = self.effective_mss(ip_mtu);
+        if self.pending_fast_retransmit {
+            let size = smaller(mss, self.tx_buffer.len());
+            repr.seq_number = self.local_seq_no;
+            self.pending_fast_retransmit = false;
+            return (0, size, false);
+        }
+        let edge = seq_add(self.local_seq_no, self.remote_win_len);
+        let mut limit = if seq_ge(edge, self.remote_last_seq) { seq_diff(edge, self.remote_last_seq) } else { 0 };
+        let mut probe = false;
+        if limit == 0 && self.timer.should_zero_window_probe(now) {
+            limit = 1;
+            probe = true;
+        }
+        (seq_diff(self.remote_last_seq, self.local_seq_no), smaller(limit, mss), probe)
+    }
+
+    /// The flag after the data: FIN when this side has closed, and PSH at the end of the queue.
+    #[total]
+    fn data_flag(&self, repr: &mut TcpRepr, offset: usize, payload_len: usize)
+        ensures { repr.new ≡ specs.data_flag self.now repr.old offset payload_len }
+    {
+        let queued = self.tx_buffer.len();
+        if payload_len <= queued && offset == queued - payload_len {
+            if wants_fin(self.state) {
+                repr.control = Control::Fin;
+            } else if payload_len > 0 {
+                repr.control = Control::Psh;
+            }
+        }
+    }
+
+    /// What is left after the segment went out.
+    #[total]
+    fn sent(&mut self, now: u64, repr: &TcpRepr, payload_len: usize, probe: bool, keep_alive: bool)
+        requires { 2 * payload_len < 18446744073709551616 }
+        ensures { self.new ≡ specs.sent self.old now repr.now payload_len probe keep_alive }
+    {
+        self.timer = self.timer.rewind_keep_alive(now, self.keep_alive);
+        self.ack_delay_timer = AckDelayTimer::AckIdle;
+        if probe {
+            self.timer = self.timer.rewind_zero_window_probe(now);
+            return;
+        }
+        if keep_alive {
+            return;
+        }
+        let seg_len = payload_len + control_len(repr.control);
+        self.remote_last_seq = seq_max(self.remote_last_seq, seq_add(repr.seq_number, seg_len));
+        self.remote_last_ack = repr.ack_number;
+        self.remote_last_win = repr.window_len;
+        if seg_len > 0 {
+            self.rtte.on_send(now, seq_add(repr.seq_number, seg_len));
+            if !self.timer.is_retransmit() {
+                let rto = self.rtte.retransmission_timeout();
+                self.timer = self.timer.set_for_retransmit(now, rto);
+            }
+        }
+        if is_closed(self.state) {
+            self.tuple = None;
+        }
+    }
+
+    /// The flags and the payload that the state gives, and whether the segment probes a zero window.
+    #[total]
+    fn body(&mut self, now: u64, ip_mtu: usize, repr: &mut TcpRepr) -> (Vec<u8>, bool)
+        ensures { (self.new, repr.new, result.0, result.1) ≡ specs.body self.old now ip_mtu repr.old }
+    {
+        if is_closed(self.state) {
+            repr.control = Control::Rst;
+            return (Vec::new(), false);
+        }
+        if is_syn_state(self.state) {
+            self.syn_segment(repr);
+            return (Vec::new(), false);
+        }
+        if sends_data(self.state) {
+            let (offset, size, probe) = self.data_part(now, ip_mtu, repr);
+            let payload = self.tx_buffer.allocated(offset, size);
+            self.data_flag(repr, offset, payload.len());
+            return (payload, probe);
+        }
+        (Vec::new(), false)
+    }
+
+    #[total]
+    fn is_keep_alive(&self, now: u64, repr: &TcpRepr, payload: &Vec<u8>) -> bool
+        ensures { result ≡ specs.is_keep_alive self.now now repr.now payload.now }
+    {
+        self.timer.should_keep_alive(now) && repr_is_empty(repr.control, payload.len())
+    }
+
+    #[total]
+    fn with_mss(&self, ip_mtu: usize, repr: &mut TcpRepr)
+        ensures { repr.new ≡ specs.with_mss self.now ip_mtu repr.old }
+    {
+        if is_control(repr.control, Control::Syn) {
+            repr.max_seg_size = Some((less(less(ip_mtu, ip_header_len(self.tuple)), 20) % 65536) as u16);
+        }
+    }
+
+    #[total]
+    fn built(&mut self, tuple: Tuple, now: u64, ip_mtu: usize, can_emit: bool) -> Option<Outgoing>
+        ensures {
+            (self.new, result) ≡ specs.dispatch_on self.old tuple now ip_mtu can_emit
+        }
+    {
+        if !self.wants_to_send(now, ip_mtu) {
+            if self.timer.should_close(now) {
+                self.reset();
+            }
+            return None;
+        }
+        let mut repr = segment(tuple.local_port, tuple.remote_port, self.remote_last_seq, self.next_ack(), self.scaled_window());
+        let (mut payload, probe) = self.body(now, ip_mtu, &mut repr);
+        let keep_alive = self.is_keep_alive(now, &repr, &payload);
+        if keep_alive {
+            repr.seq_number = seq_sub(repr.seq_number, 1);
+            let mut one: Vec<u8> = Vec::new();
+            one.push(0);
+            payload = one;
+        }
+        self.with_mss(ip_mtu, &mut repr);
+        if !can_emit {
+            return None;
+        }
+        self.sent(now, &repr, payload.len(), probe, keep_alive);
+        let hop_limit = match self.hop_limit {
+            Some(h) => h,
+            None => 64,
+        };
+        Some(Outgoing { src_addr: tuple.local_addr, dst_addr: tuple.remote_addr, hop_limit, repr, payload })
+    }
+
+    /// The segment to send now, if there is one. `ip_mtu` is the interface's, `has_addr` whether the interface
+    /// still has the local address, and `can_emit` whether the interface can send to the peer now: if not, the
+    /// segment is lost as in the crate, where `emit` fails, and the socket keeps what it did before.
+    #[total]
+    pub fn dispatch(&mut self, now: u64, ip_mtu: usize, has_addr: bool, can_emit: bool) -> Option<Outgoing>
+        ensures { (self.new, result) ≡ specs.dispatch self.old now ip_mtu has_addr can_emit }
+    {
+        let tuple = match self.tuple {
+            Some(t) => t,
+            None => return None,
+        };
+        if !has_addr {
+            self.reset();
+            return None;
+        }
+        self.expire(now);
+        self.built(tuple, now, ip_mtu, can_emit)
+    }
+
+    /// The first half of `dispatch`: the check of the local address, then the timeout and the retransmission timer.
+    /// It gives the tuple to send on, if the socket has one and kept it. Then `wants_to_send` says whether the
+    /// socket has a segment to send, and `dispatch_on` makes it: so an interface knows that the socket wants to send
+    /// before it looks for the peer's hardware address, as the crate's does.
+    #[total]
+    pub fn dispatch_prepare(&mut self, now: u64, has_addr: bool) -> Option<Tuple>
+        ensures { (self.new, result) ≡ specs.prepared self.old self.old.tuple now has_addr }
+    {
+        let tuple = match self.tuple {
+            Some(t) => t,
+            None => return None,
+        };
+        if !has_addr {
+            self.reset();
+            return None;
+        }
+        self.expire(now);
+        Some(tuple)
+    }
+
+    /// Whether the socket has a segment to send now.
+    #[total]
+    pub fn wants(&self, now: u64, ip_mtu: usize) -> bool
+        ensures { result ≡ specs.wants_to_send self.now now ip_mtu }
+    {
+        self.wants_to_send(now, ip_mtu)
+    }
+
+    /// The second half of `dispatch`, on the tuple that `dispatch_prepare` gave.
+    #[total]
+    pub fn dispatch_on(&mut self, tuple: Tuple, now: u64, ip_mtu: usize, can_emit: bool) -> Option<Outgoing>
+        ensures { (self.new, result) ≡ specs.dispatch_on self.old tuple now ip_mtu can_emit }
+    {
+        self.built(tuple, now, ip_mtu, can_emit)
+    }
+
+    /// When to call `dispatch` next.
+    #[total]
+    pub fn poll_at(&self, now: u64, ip_mtu: usize) -> PollAt
+        ensures { result ≡ specs.poll_at self.now now ip_mtu }
+    {
+        if self.tuple.is_none() {
+            return PollAt::Ingress;
+        }
+        if self.remote_last_ts.is_none() || is_closed(self.state) || self.seq_to_transmit(ip_mtu) || self.window_to_update() {
+            return PollAt::Now;
+        }
+        let delayed = if !self.ack_to_transmit() {
+            PollAt::Ingress
+        } else {
+            match self.ack_delay_timer {
+                AckDelayTimer::AckIdle => PollAt::Now,
+                AckDelayTimer::AckWaiting(t) => PollAt::Time(t),
+                AckDelayTimer::AckImmediate => PollAt::Now,
+            }
+        };
+        let timeout = match (self.remote_last_ts, self.timeout) {
+            (Some(last), Some(timeout)) => PollAt::Time(later(last, timeout)),
+            _ => PollAt::Ingress,
+        };
+        earlier(earlier(timer_poll_at(self.timer), timeout), delayed)
+    }
+}

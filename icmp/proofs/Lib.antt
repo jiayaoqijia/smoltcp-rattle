@@ -1,0 +1,28 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ◌+◌, ◌≡◌, ◌<◌, ℕ, refl, take, length
+from native.List use get_or
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, lengths, elements, replicate
+from std.List use append_assoc
+
+pub replicate-snoc : (k : ℕ) (x : ℕ) → replicate k x ++ (x ∷ []) ≡ replicate (k + 1) x
+unfolding replicate
+replicate-snoc zero x = refl
+replicate-snoc (suc k) x = grind (replicate-snoc k x)
+
+pub take-all : (l : List ℕ) → take (length l) l ≡ l
+take-all [] = refl
+take-all (x ∷ xs) = grind (take-all xs)
+
+pub take-snoc : (l : List ℕ) (j : ℕ) → j < length l → take (j + 1) l ≡ take j l ++ (get_or l j 0 ∷ [])
+take-snoc [] j h = absurd (omega only h)
+take-snoc (x ∷ xs) zero h = refl
+take-snoc (x ∷ xs) (suc j) h = grind (take-snoc xs j (omega only h))
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, replicate-snoc, append_assoc, take-all, take-snoc)

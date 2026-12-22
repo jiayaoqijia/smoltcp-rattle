@@ -1,0 +1,51 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ltb, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌,
+    refl, true, false
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from RattleGenerated.Prelude use drop
+from native.List use get_or, get_elem?
+from native.List use get_elem?-eq-get_or, lengths, elements
+from Rattle.iface.specs use Neighbor, find_from, find, oldest_from, oldest
+from RattleGenerated.Prelude use Bool, ◌⊎◌, inl, inr
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+pub drop-at : (ns : List Neighbor) (k : ℕ) (x : Neighbor) → get_elem? ns k ≡ Some x → drop k ns ≡ x ∷ drop (k + 1) ns
+drop-at [] k x h = absurd (grind only (h))
+drop-at (n ∷ ns) zero x h = grind (h)
+drop-at (n ∷ ns) (suc k) x h = grind (drop-at ns k x (grind (h)))
+
+-- The place that `find` gives is in the list.
+pub find_from-small : (ns : List Neighbor) (ip j k : ℕ) → find_from ns ip j ≡ Some k → k < j + length ns
+find_from-small [] ip j k h = absurd (grind only (h))
+find_from-small (n ∷ ns) ip j k h =
+  elim (bool-cases (eqb n.ip ip)) [
+    inl yes_ ↦ grind (h, yes_)
+  | inr no_ ↦ grind (find_from-small ns ip (j + 1) k (grind (h, no_)))
+  ]
+
+pub find-small : (ns : List Neighbor) (ip k : ℕ) → find ns ip ≡ Some k → k < length ns
+find-small ns ip k h = grind (find_from-small ns ip 0 k h)
+
+-- And so is the one that `oldest` gives.
+pub oldest_from-small : (ns : List Neighbor) (k b e : ℕ) → b < k → oldest_from ns k b e < k + length ns
+oldest_from-small [] k b e h = grind (h)
+oldest_from-small (n ∷ ns) k b e h =
+  elim (bool-cases (ltb n.expires_at e)) [
+    inl lt_ ↦ grind (lt_, oldest_from-small ns (k + 1) k n.expires_at (omega))
+  | inr ge_ ↦ grind (ge_, oldest_from-small ns (k + 1) b e (omega only h))
+  ]
+
+pub oldest-small : (ns : List Neighbor) → 0 < length ns → oldest ns < length ns
+oldest-small [] h = absurd (grind only (h))
+oldest-small (n ∷ ns) h = grind (oldest_from-small ns 1 0 n.expires_at (omega))
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, find-small, oldest-small, drop-at)

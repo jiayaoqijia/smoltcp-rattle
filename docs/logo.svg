@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="smoltcp-rattle: a packet of stacked headers and a check mark, between brackets">
+  <rect width="128" height="128" rx="28" fill="#16213a"/>
+  <g fill="none" stroke="#4f6fa8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M26 34 H16 V94 H26"/>
+    <path d="M102 34 H112 V94 H102"/>
+  </g>
+  <g fill="#7fa7ff">
+    <rect x="32" y="38" width="44" height="9" rx="2"/>
+    <rect x="32" y="51" width="38" height="9" rx="2"/>
+    <rect x="32" y="64" width="32" height="9" rx="2"/>
+    <rect x="32" y="77" width="26" height="13" rx="2" opacity="0.55"/>
+  </g>
+  <path d="M68 76 L78 86 L96 62" fill="none" stroke="#5fe3a1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

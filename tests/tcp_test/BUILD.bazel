@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "tcp_test",
+    deps = [
+        "@rattle//library/std",
+        "//smoltcp:smoltcp",
+        "//tcp:tcp",
+    ],
+    o3 = True,
+)

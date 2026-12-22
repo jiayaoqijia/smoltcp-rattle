@@ -1,0 +1,50 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.iface.crate.given use in_network-given, has_addr-given, is_broadcast-given, source-given, find-given,
+    lookup-given, oldest-given
+from Rattle.iface.specs use in_network as s_in_network, has_addr as s_has_addr, subnet_broadcast, source_from,
+    find as s_find, find_from, lookup as s_lookup, oldest as s_oldest, oldest_from
+from RattleGenerated.Prelude use Bool, None, Option, Some, false, length, drop, true, ℕ, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌<◌
+from native.List use get_or
+
+abbrev pub in_network {𝓁} : in_network-given {𝓁, _}
+in_network = record {
+  loop-c = λ now. s_in_network now.addrs.now now.a ≡ s_in_network now.c-iterator now.a;
+}
+
+abbrev pub has_addr {𝓁} : has_addr-given {𝓁, _}
+has_addr = record {
+  loop-c = λ now. s_has_addr now.addrs.now now.a ≡ s_has_addr now.c-iterator now.a;
+}
+
+abbrev pub is_broadcast {𝓁} : is_broadcast-given {𝓁, _}
+is_broadcast = record {
+  loop-c = λ now. subnet_broadcast now.addrs.now now.a ≡ subnet_broadcast now.c-iterator now.a;
+}
+
+abbrev pub source {𝓁} : source-given {𝓁, _}
+source = record {
+  loop-c = λ now. source_from now.addrs.now now.dst None ≡ source_from now.c-iterator now.dst now.first;
+}
+
+abbrev pub find {𝓁} : find-given {𝓁, _}
+find = record {
+  loop-k = λ now. (s_find now.ns.now now.ip ≡ find_from (drop now.k now.ns.now) now.ip now.k) × (now.k ≤ length now.ns.now);
+  loop-k-measure = λ now. length now.ns - now.k;
+}
+
+abbrev pub lookup {𝓁} : lookup-given {𝓁, _}
+lookup = record {
+  loop-n = λ now. s_lookup now.ns.now now.ip now.now ≡ s_lookup now.n-iterator now.ip now.now;
+}
+
+abbrev pub oldest {𝓁} : oldest-given {𝓁, _}
+oldest = record {
+  loop-k = λ now. (s_oldest now.ns.now ≡ oldest_from (drop now.k now.ns.now) now.k now.best now.e)
+                  × (1 ≤ now.k) × (now.k ≤ length now.ns.now);
+  loop-k-measure = λ now. length now.ns - now.k;
+}

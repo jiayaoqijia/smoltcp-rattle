@@ -1,0 +1,119 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- smoltcp 0.14.0's UDP socket, as definitions that follow the crate's code.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, Ok, Err, Result, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ, ⊤,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, set
+from Rattle.smoltcp.types use IpAddress, Ipv4, Ipv6
+from Rattle.smoltcp.specs use UdpRepr
+from Rattle.udp.types use BindError, InvalidState, Unaddressable, SendError, BufferFull, RecvError, Exhausted, Truncated
+from Rattle.udp.types use Unaddressable as SendUnaddressable
+from Rattle.packet.specs use Header, Packets, enqueue, dequeue, peek, reset
+pub from Rattle.storage.specs use copy
+
+pub record Endpoint : Type 0 where
+  pub addr : IpAddress
+  pub port : ℕ
+
+pub record Listen : Type 0 where
+  pub addr : Option IpAddress
+  pub port : ℕ
+
+pub record Meta : Type 0 where
+  pub endpoint : Endpoint
+  pub local_address : Option IpAddress
+
+pub record Sock : Type 0 where
+  pub endpoint : Listen
+  pub rx : Packets
+  pub tx : Packets
+  pub hop_limit : Option ℕ
+
+abbrev pub ip_eq : IpAddress → IpAddress → Bool
+ip_eq (Ipv4 x) (Ipv4 y) = eqb x y
+ip_eq (Ipv6 x) (Ipv6 y) = eqb x y
+ip_eq _ _ = false
+
+abbrev pub is_unspecified : IpAddress → Bool
+is_unspecified (Ipv4 x) = eqb x 0
+is_unspecified (Ipv6 x) = eqb x 0
+
+abbrev pub is_multicast : IpAddress → Bool
+is_multicast (Ipv4 x) = eqb (x / 268435456) 14
+is_multicast (Ipv6 x) = eqb (x / 1329227995784915872903807060280344576) 255
+
+abbrev pub header_of : Meta → Header
+header_of m = record { addr = m.endpoint.addr; port = m.endpoint.port; local = m.local_address }
+
+abbrev pub meta_of : Header → Meta
+meta_of h = record { endpoint = record { addr = h.addr; port = h.port }; local_address = h.local }
+
+abbrev pub unbound : Listen
+unbound = record { addr = None; port = 0 }
+
+abbrev pub new : Packets → Packets → Sock
+new rx tx = record { endpoint = unbound; rx = rx; tx = tx; hop_limit = None }
+
+abbrev pub set_hop_limit : Sock → Option ℕ → Sock × Bool
+set_hop_limit s (Some zero) = (s, false)
+set_hop_limit s h = (record s { hop_limit = h }, true)
+
+abbrev pub hop_or : Option ℕ → ℕ
+hop_or (Some h) = h
+hop_or None = 64
+
+abbrev pub hop : Sock → ℕ
+hop s = hop_or s.hop_limit
+
+abbrev pub is_open : Sock → Bool
+is_open s = not (eqb s.endpoint.port 0)
+
+abbrev pub bind : Sock → Listen → Sock × Result ⊤ BindError
+bind s e =
+  cond (eqb e.port 0) (s, Err Unaddressable)
+    (cond (not (eqb s.endpoint.port 0)) (s, Err InvalidState) (record s { endpoint = e }, Ok tt))
+
+abbrev pub close : Sock → Sock
+close s = record s { endpoint = unbound; tx = reset s.tx; rx = reset s.rx }
+
+abbrev pub send_slice : Sock → List ℕ → Meta → Sock × Result ⊤ SendError
+send_slice s d m =
+  cond (eqb s.endpoint.port 0 || is_unspecified m.endpoint.addr || eqb m.endpoint.port 0) (s, Err SendUnaddressable)
+    (cond (enqueue s.tx d (header_of m)).1 (record s { tx = (enqueue s.tx d (header_of m)).0 }, Ok tt)
+       (record s { tx = (enqueue s.tx d (header_of m)).0 }, Err BufferFull))
+
+-- What `recv_slice` and `peek_slice` give for the datagram they took or saw.
+abbrev pub copied : List ℕ → Option (Header × List ℕ) → List ℕ × Result (ℕ × Meta) RecvError
+copied d None = (d, Err Exhausted)
+copied d (Some p) =
+  cond (ltb (length d) (length p.1)) (d, Err Truncated) (copy d 0 p.1 0 (length p.1), Ok (length p.1, meta_of p.0))
+
+abbrev pub recv_slice : Sock → List ℕ → Sock × List ℕ × Result (ℕ × Meta) RecvError
+recv_slice s d = (record s { rx = (dequeue s.rx).0 }, (copied d (dequeue s.rx).1).0, (copied d (dequeue s.rx).1).1)
+
+abbrev pub peek_slice : Sock → List ℕ → Sock × List ℕ × Result (ℕ × Meta) RecvError
+peek_slice s d = (record s { rx = (peek s.rx).0 }, (copied d (peek s.rx).1).0, (copied d (peek s.rx).1).1)
+
+abbrev pub accepts_at : Option IpAddress → IpAddress → Bool → Bool
+accepts_at None _ _ = true
+accepts_at (Some a) dst b = ip_eq a dst || b || is_multicast dst
+
+abbrev pub accepts : Sock → IpAddress → ℕ → Bool → Bool
+accepts s dst port b = cond (not (eqb s.endpoint.port port)) false (accepts_at s.endpoint.addr dst b)
+
+abbrev pub process : Sock → IpAddress → IpAddress → UdpRepr → List ℕ → Sock
+process s src dst r p = record s { rx = (enqueue s.rx p (record { addr = src; port = r.src_port; local = Some dst })).0 }
+
+abbrev pub sendable : Option (Header × List ℕ) → Option (Meta × List ℕ)
+sendable None = None
+sendable (Some p) = Some (meta_of p.0, p.1)
+
+abbrev pub peek_send : Sock → Sock × Option (Meta × List ℕ)
+peek_send s = (record s { tx = (peek s.tx).0 }, sendable (peek s.tx).1)
+
+abbrev pub sent : Sock → Sock
+sent s = record s { tx = (dequeue s.tx).0 }

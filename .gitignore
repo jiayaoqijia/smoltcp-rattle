@@ -1,0 +1,9 @@
+/bazel-*
+/MODULE.bazel.lock
+/target/
+/build/
+/user.bazelrc
+/tests/vectors/
+/tests/oracle/target/
+/bench/rust/target/
+/bench/rust/target*/

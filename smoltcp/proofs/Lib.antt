@@ -1,0 +1,74 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Checksum
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, get_or, lengths, elements
+
+from Rattle.smoltcp.specs use walk, apply, Opts
+from Rattle.smoltcp.crate.proofs.Checksum use weights-at, weights-end, weights-end, Bytes, cols-weights, sum-norm
+from Rattle.smoltcp.crate.needs use data-returns-goal
+from Rattle.smoltcp.specs use cols, weights, norm, sum
+from RattleChecker.Goals.EachItem use EachItem
+from RattleGenerated.Prelude use Some, ◌*◌, ◌^◌, ◌/◌, ◌%◌, inl, inr
+from native.List use get_elem?
+from Rattle.smoltcp.types use Malformed
+from RattleGenerated.Prelude use
+    Err, List, Ok, Result, [], cond, drop, eqb, leb, length, ltb, ℕ, ◌∷◌, ◌≤◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌||◌, refl
+from Prim.Native.Nat use suc, zero
+
+-- One step of the walk over the options, for fuel that is left.
+pub walk-next : (f : ℕ) (m : List ℕ) (i e : ℕ) (s : Opts) → 0 < f →
+  walk f m i e s ≡
+    cond (leb e i || eqb (get_or m i 0) 0) (Ok s)
+    (cond (eqb (get_or m i 0) 1) (walk (f - 1) m (i + 1) e s)
+    (cond (leb e (i + 1) || ltb (get_or m (i + 1) 0) 2 || ltb (e - i) (get_or m (i + 1) 0)) (Err Malformed)
+       (elim (apply (get_or m i 0) (get_or m (i + 1) 0) m (i + 2) s) [
+          Err x ↦ Err x
+        | Ok t ↦ walk (f - 1) m (i + get_or m (i + 1) 0) e t ])))
+walk-next zero _ _ _ _ lt = absurd (omega only lt)
+walk-next (suc f) m i e s _ = let back : suc f - 1 ≡ f = omega in rw back refl
+
+-- The bytes from `i` on, one or two at a time.
+pub drop-two : (m : List ℕ) (i : ℕ) → i + 1 < length m → drop i m ≡ get_or m i 0 ∷ get_or m (i + 1) 0 ∷ drop (i + 2) m
+drop-two [] _ lt = absurd (omega only lt)
+drop-two (_ ∷ []) zero lt = absurd (omega only lt)
+drop-two (_ ∷ _ ∷ _) zero _ = refl
+drop-two (_ ∷ rest) (suc i) lt = grind (drop-two rest i (omega only lt))
+
+pub drop-one : (m : List ℕ) (i : ℕ) → i + 1 ≡ length m → drop i m ≡ get_or m i 0 ∷ []
+drop-one [] _ eq = absurd (omega only eq)
+drop-one (_ ∷ []) zero _ = refl
+drop-one (_ ∷ _ ∷ _) zero eq = absurd (omega only eq)
+drop-one (_ ∷ rest) (suc i) eq = grind (drop-one rest i (omega only eq))
+
+pub drop-end : (m : List ℕ) (i : ℕ) → length m ≤ i → drop i m ≡ []
+drop-end [] zero _ = refl
+drop-end [] (suc _) _ = refl
+drop-end (_ ∷ _) zero le = absurd (omega only le)
+drop-end (_ ∷ rest) (suc i) le = drop-end rest i (omega only le)
+
+-- The bytes of a slice of `u8`s are below 256.
+pub items-bytes {𝓁} : (m : List ℕ) → EachItem {𝓁, 0} ℕ (λ x. x < 2 ^ 8) m → Bytes m
+items-bytes [] each i = grind
+items-bytes (x ∷ r) each zero = each zero x refl
+items-bytes (x ∷ r) each (suc i) = items-bytes {𝓁} r (λ k y e. each (suc k) y e) i
+
+pub data-returns {𝓁} : data-returns-goal {𝓁}
+data-returns known =
+  let m = known.args.bytes.now in
+  let inv = known.loop-i.invariant in
+  let b : Bytes m = items-bytes {𝓁} m known.ranges.bytes-items in
+  let l : 32 * known.chunks.result ≤ length m = omega only (inv.5, inv.6) in
+  let c : known.chunks.result ≤ 16777215 = omega only (inv.5, inv.7) in
+  let cw = cols-weights m known.chunks.result b l c in
+  let s = sum-norm m b in
+  let past : length m ≤ known.loop-i.i = omega only (inv.6, known.loop-i-test.is) in
+  let e = weights-end m known.loop-i.i (known.loop-i.i % 2) past in
+  grind (inv.0, inv.4, cw, s, e, known.folded.ensures.value)
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, walk-next, drop-two, drop-one, drop-end,
+    weights-at, weights-end)

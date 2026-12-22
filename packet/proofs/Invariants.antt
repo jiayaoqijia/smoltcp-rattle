@@ -1,0 +1,16 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.packet.crate.given use impl-PacketBuffer-new-given
+from Rattle.packet.specs use blank
+from RattleGenerated.Prelude use length, ◌≡◌, ◌≤◌, ◌-◌, ℕ
+from native.List use replicate
+
+abbrev pub impl-PacketBuffer-new {𝓁} : impl-PacketBuffer-new-given {𝓁, _}
+impl-PacketBuffer-new = record {
+  loop-k = λ now. (now.slots ≡ replicate now.k blank) × (now.k ≤ now.packets);
+  loop-k-measure = λ now. now.packets - now.k;
+}

@@ -1,0 +1,94 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.storage.crate.given use
+    impl-RingBuffer-enqueue_part-given, impl-RingBuffer-dequeue_part-given, impl-RingBuffer-write_part-given,
+    impl-RingBuffer-allocated-given, impl-RingBuffer-read_part-given,
+    impl-Assembler-data_range-given, impl-Assembler-find-given, impl-Assembler-back-given,
+    impl-Assembler-take_in-given, impl-Assembler-forward-given, impl-Assembler-forward_one-given
+from Rattle.storage.specs use copy, read, sat, total, at, before, find as found, back as backed, take_in as taken,
+    forward as forwarded, forward_one as forwarded_one
+from RattleGenerated.Prelude use ℕ, length, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌<◌
+
+abbrev pub impl-RingBuffer-enqueue_part {𝓁} : impl-RingBuffer-enqueue_part-given {𝓁, _}
+impl-RingBuffer-enqueue_part = record {
+  loop-k = λ now. (now.self.old.storage ≡ copy now.self-initial.old.storage now.write_at now.data.now now.s now.k)
+                  × (now.k ≤ now.size) × (now.self.old.read_at ≡ now.self-initial.old.read_at)
+                  × (now.self.old.length ≡ now.self-initial.old.length)
+                  × (length now.self.old.storage ≡ length now.self-initial.old.storage);
+  loop-k-measure = λ now. now.size - now.k;
+}
+
+abbrev pub impl-RingBuffer-dequeue_part {𝓁} : impl-RingBuffer-dequeue_part-given {𝓁, _}
+impl-RingBuffer-dequeue_part = record {
+  loop-k = λ now. (now.data.old ≡ copy now.data-initial.old now.s now.self.old.storage now.self.old.read_at now.k)
+                  × (now.k ≤ now.size) × (length now.data.old ≡ length now.data-initial.old)
+                  × (now.self.old ≡ now.args.self.old);
+  loop-k-measure = λ now. now.size - now.k;
+}
+
+abbrev pub impl-RingBuffer-write_part {𝓁} : impl-RingBuffer-write_part-given {𝓁, _}
+impl-RingBuffer-write_part = record {
+  loop-k = λ now. (now.self.old.storage ≡ copy now.args.self.old.storage now.start_at now.data.now now.s now.k)
+                  × (now.k ≤ now.size) × (now.self.old.read_at ≡ now.args.self.old.read_at)
+                  × (now.self.old.length ≡ now.args.self.old.length)
+                  × (length now.self.old.storage ≡ length now.args.self.old.storage);
+  loop-k-measure = λ now. now.size - now.k;
+}
+
+abbrev pub impl-RingBuffer-allocated {𝓁} : impl-RingBuffer-allocated-given {𝓁, _}
+impl-RingBuffer-allocated = record {
+  loop-k = λ now. (now.out ≡ read now.self.now.storage now.start_at now.k) × (now.k ≤ now.n);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub impl-RingBuffer-read_part {𝓁} : impl-RingBuffer-read_part-given {𝓁, _}
+impl-RingBuffer-read_part = record {
+  loop-k = λ now. (now.data.old ≡ copy now.data-initial.old now.s now.self.now.storage now.start_at now.k)
+                  × (now.k ≤ now.n) × (length now.data.old ≡ length now.data-initial.old);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub impl-Assembler-data_range {𝓁} : impl-Assembler-data_range-given {𝓁, _}
+impl-Assembler-data_range = record {
+  loop-k = λ now. (now.offset ≡ before now.self.now now.k) × (now.k ≤ now.n);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub impl-Assembler-find {𝓁} : impl-Assembler-find-given {𝓁, _}
+impl-Assembler-find = record {
+  find = λ now. (found now.self.now now.off now.i now.fuel ≡ found now.self.now now.offset 0 4)
+                × (now.i + now.fuel ≡ 4);
+  find-measure = λ now. now.fuel;
+}
+
+abbrev pub impl-Assembler-back {𝓁} : impl-Assembler-back-given {𝓁, _}
+impl-Assembler-back = record {
+  loop-k = λ now. (backed now.self.old now.i now.k ≡ backed now.args.self.old now.i 3) × (now.k ≤ 3)
+                  × (length now.self.old ≡ 4);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub impl-Assembler-take_in {𝓁} : impl-Assembler-take_in-given {𝓁, _}
+impl-Assembler-take_in = record {
+  loop-j = λ now. (taken now.self.old now.i now.j now.e (4 - now.j) ≡ taken now.args.self.old now.i (now.i + 1) now.e (4 - (now.i + 1)))
+                  × (now.i + 1 ≤ now.j) × (now.j ≤ 4) × (length now.self.old ≡ 4);
+  loop-j-measure = λ now. 4 - now.j;
+}
+
+abbrev pub impl-Assembler-forward {𝓁} : impl-Assembler-forward-given {𝓁, _}
+impl-Assembler-forward = record {
+  move = λ now. (forwarded now.self.old now.x now.shift (4 - now.x) ≡ forwarded now.args.self.old (now.i + 1) now.shift (4 - (now.i + 1)))
+                × (now.i + 1 ≤ now.x) × (now.x ≤ 4) × (length now.self.old ≡ 4);
+  move-measure = λ now. 4 - now.x;
+}
+
+abbrev pub impl-Assembler-forward_one {𝓁} : impl-Assembler-forward_one-given {𝓁, _}
+impl-Assembler-forward_one = record {
+  move = λ now. (forwarded_one now.self.old now.i (3 - now.i) ≡ forwarded_one now.args.self.old 0 3)
+                × (now.i ≤ 3) × (length now.self.old ≡ 4);
+  move-measure = λ now. 3 - now.i;
+}

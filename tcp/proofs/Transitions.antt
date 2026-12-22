@@ -1,0 +1,376 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Each change of state that a segment, a timer or `close` makes is an arc of RFC 9293's diagram: `rfc_step`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use drop, take, length, ◌+◌, Bool, List, None, Option, Some, cond, eqb, false, true, ℕ, ◌≡◌, ◌⊎◌, inl, inr, refl
+from Rattle.smoltcp.types use IpAddress, Control, Psh, Syn, Fin, Rst
+from Rattle.smoltcp.types use None as Plain
+from Rattle.smoltcp.specs use TcpRepr
+from Rattle.storage.specs use Contig
+from Rattle.tcp.types use State, Closed, Listen, SynSent, SynReceived, Established, FinWait1, FinWait2, CloseWait,
+    Closing, LastAck, TimeWait, Admit, Stop, Take
+from Rattle.tcp.specs use fin_held, quash, acked, next_ack, with_mss, alive, alive_payload, is_keep_alive, wants_to_send, should_close, timed_out, segment, scaled_window, Sock, Outgoing, Acked, rfc_step, check_in, check_ack, ack_range, challenge_ack_reply,
+    challenged, ack_reply, stop_with, admit, admit_in, admit_open, refused, trans, transition, take_ack, take_data,
+    data_with, replied, delayed, after_check, after_admit, after_trans, process, close, closed_state, dispatch,
+    dispatch_to, dispatch_on, built, emitted, sent, sent_data, body, data_body, data_part, expire, expired, stamped,
+    retransmitting, reset, acks, counted, moved_to, timers, windowed, Tuple
+from std.Path use ap, sym, ◌∙◌
+
+pub refl-step : (st : State) → rfc_step st st ≡ true
+refl-step Closed = refl
+refl-step Listen = refl
+refl-step SynSent = refl
+refl-step SynReceived = refl
+refl-step Established = refl
+refl-step FinWait1 = refl
+refl-step FinWait2 = refl
+refl-step CloseWait = refl
+refl-step Closing = refl
+refl-step LastAck = refl
+refl-step TimeWait = refl
+
+pub to-closed : (st : State) → rfc_step st Closed ≡ true
+to-closed st = refl
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+pub challenge-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  → (challenge_ack_reply s now src dst r).0.state ≡ s.state
+challenge-state s now src dst r = grind
+
+pub ack_range-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (a : ℕ)
+  → (ack_range s now src dst r a).0.state ≡ s.state
+ack_range-state s now src dst r a = grind (challenge-state s now src dst r)
+
+pub check_in-state : (s : Sock) (st : State) (c : Control) (o : Option ℕ) (now : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (plen : ℕ) → (check_in s st c o now src dst r plen).0.state ≡ s.state
+check_in-state s Closed Plain None now src dst r plen = grind
+check_in-state s Closed Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closed Psh None now src dst r plen = grind
+check_in-state s Closed Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closed Syn None now src dst r plen = grind
+check_in-state s Closed Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closed Fin None now src dst r plen = grind
+check_in-state s Closed Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closed Rst None now src dst r plen = grind
+check_in-state s Closed Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Listen Plain None now src dst r plen = grind
+check_in-state s Listen Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Listen Psh None now src dst r plen = grind
+check_in-state s Listen Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Listen Syn None now src dst r plen = grind
+check_in-state s Listen Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Listen Fin None now src dst r plen = grind
+check_in-state s Listen Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Listen Rst None now src dst r plen = grind
+check_in-state s Listen Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynSent Plain None now src dst r plen = grind
+check_in-state s SynSent Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynSent Psh None now src dst r plen = grind
+check_in-state s SynSent Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynSent Syn None now src dst r plen = grind
+check_in-state s SynSent Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynSent Fin None now src dst r plen = grind
+check_in-state s SynSent Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynSent Rst None now src dst r plen = grind
+check_in-state s SynSent Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynReceived Plain None now src dst r plen = grind
+check_in-state s SynReceived Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynReceived Psh None now src dst r plen = grind
+check_in-state s SynReceived Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynReceived Syn None now src dst r plen = grind
+check_in-state s SynReceived Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynReceived Fin None now src dst r plen = grind
+check_in-state s SynReceived Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s SynReceived Rst None now src dst r plen = grind
+check_in-state s SynReceived Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Established Plain None now src dst r plen = grind
+check_in-state s Established Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Established Psh None now src dst r plen = grind
+check_in-state s Established Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Established Syn None now src dst r plen = grind
+check_in-state s Established Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Established Fin None now src dst r plen = grind
+check_in-state s Established Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Established Rst None now src dst r plen = grind
+check_in-state s Established Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait1 Plain None now src dst r plen = grind
+check_in-state s FinWait1 Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait1 Psh None now src dst r plen = grind
+check_in-state s FinWait1 Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait1 Syn None now src dst r plen = grind
+check_in-state s FinWait1 Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait1 Fin None now src dst r plen = grind
+check_in-state s FinWait1 Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait1 Rst None now src dst r plen = grind
+check_in-state s FinWait1 Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait2 Plain None now src dst r plen = grind
+check_in-state s FinWait2 Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait2 Psh None now src dst r plen = grind
+check_in-state s FinWait2 Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait2 Syn None now src dst r plen = grind
+check_in-state s FinWait2 Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait2 Fin None now src dst r plen = grind
+check_in-state s FinWait2 Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s FinWait2 Rst None now src dst r plen = grind
+check_in-state s FinWait2 Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s CloseWait Plain None now src dst r plen = grind
+check_in-state s CloseWait Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s CloseWait Psh None now src dst r plen = grind
+check_in-state s CloseWait Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s CloseWait Syn None now src dst r plen = grind
+check_in-state s CloseWait Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s CloseWait Fin None now src dst r plen = grind
+check_in-state s CloseWait Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s CloseWait Rst None now src dst r plen = grind
+check_in-state s CloseWait Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closing Plain None now src dst r plen = grind
+check_in-state s Closing Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closing Psh None now src dst r plen = grind
+check_in-state s Closing Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closing Syn None now src dst r plen = grind
+check_in-state s Closing Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closing Fin None now src dst r plen = grind
+check_in-state s Closing Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s Closing Rst None now src dst r plen = grind
+check_in-state s Closing Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s LastAck Plain None now src dst r plen = grind
+check_in-state s LastAck Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s LastAck Psh None now src dst r plen = grind
+check_in-state s LastAck Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s LastAck Syn None now src dst r plen = grind
+check_in-state s LastAck Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s LastAck Fin None now src dst r plen = grind
+check_in-state s LastAck Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s LastAck Rst None now src dst r plen = grind
+check_in-state s LastAck Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s TimeWait Plain None now src dst r plen = grind
+check_in-state s TimeWait Plain (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s TimeWait Psh None now src dst r plen = grind
+check_in-state s TimeWait Psh (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s TimeWait Syn None now src dst r plen = grind
+check_in-state s TimeWait Syn (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s TimeWait Fin None now src dst r plen = grind
+check_in-state s TimeWait Fin (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+check_in-state s TimeWait Rst None now src dst r plen = grind
+check_in-state s TimeWait Rst (Some a) now src dst r plen = grind (ack_range-state s now src dst r a)
+
+pub check_ack-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (check_ack s now src dst r plen).0.state ≡ s.state
+check_ack-state s now src dst r plen = check_in-state s s.state r.control r.ack_number now src dst r plen
+
+pub refused-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (refused s now src dst r plen).0.state ≡ s.state
+refused-state s now src dst r plen = grind (challenge-state s now src dst r)
+
+pub admit_open-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (admit_open s now src dst r plen).0.state ≡ s.state
+admit_open-state s now src dst r plen =
+  grind (refused-state s now src dst r plen, refused-state (record s { timer = _ }) now src dst r plen)
+
+pub admit_in-state : (st : State) (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (admit_in st s now src dst r plen).0.state ≡ s.state
+admit_in-state Closed s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state Listen s now src dst r plen = refl
+admit_in-state SynSent s now src dst r plen = refl
+admit_in-state SynReceived s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state Established s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state FinWait1 s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state FinWait2 s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state CloseWait s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state Closing s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state LastAck s now src dst r plen = admit_open-state s now src dst r plen
+admit_in-state TimeWait s now src dst r plen = admit_open-state s now src dst r plen
+
+pub admit-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (admit s now src dst r plen).0.state ≡ s.state
+admit-state s now src dst r plen = admit_in-state s.state s now src dst r plen
+
+pub trans-step : (s : Sock) (st : State) → s.state ≡ st → (c : Control) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (a : Acked) → rfc_step st (trans s st c now iss src dst r a).0.state ≡ true
+trans-step s Closed e Plain now iss src dst r a = grind (e, refl-step Closed, challenge-state s now src dst r)
+trans-step s Closed e Psh now iss src dst r a = grind (e, refl-step Closed, challenge-state s now src dst r)
+trans-step s Closed e Syn now iss src dst r a = grind (e, refl-step Closed, challenge-state s now src dst r)
+trans-step s Closed e Fin now iss src dst r a = grind (e, refl-step Closed, challenge-state s now src dst r)
+trans-step s Closed e Rst now iss src dst r a = grind (e, refl-step Closed, challenge-state s now src dst r)
+trans-step s Listen e Plain now iss src dst r a = grind (e, refl-step Listen, challenge-state s now src dst r)
+trans-step s Listen e Psh now iss src dst r a = grind (e, refl-step Listen, challenge-state s now src dst r)
+trans-step s Listen e Syn now iss src dst r a = grind (e, refl-step Listen, challenge-state s now src dst r)
+trans-step s Listen e Fin now iss src dst r a = grind (e, refl-step Listen, challenge-state s now src dst r)
+trans-step s Listen e Rst now iss src dst r a = grind (e, refl-step Listen, challenge-state s now src dst r)
+trans-step s SynSent e Plain now iss src dst r a = grind (e, refl-step SynSent, challenge-state s now src dst r)
+trans-step s SynSent e Psh now iss src dst r a = grind (e, refl-step SynSent, challenge-state s now src dst r)
+trans-step s SynSent e Syn now iss src dst r a = grind (e, refl-step SynSent, challenge-state s now src dst r)
+trans-step s SynSent e Fin now iss src dst r a = grind (e, refl-step SynSent, challenge-state s now src dst r)
+trans-step s SynSent e Rst now iss src dst r a = grind (e, refl-step SynSent, challenge-state s now src dst r)
+trans-step s SynReceived e Plain now iss src dst r a = grind (e, refl-step SynReceived, challenge-state s now src dst r)
+trans-step s SynReceived e Psh now iss src dst r a = grind (e, refl-step SynReceived, challenge-state s now src dst r)
+trans-step s SynReceived e Syn now iss src dst r a = grind (e, refl-step SynReceived, challenge-state s now src dst r)
+trans-step s SynReceived e Fin now iss src dst r a = grind (e, refl-step SynReceived, challenge-state s now src dst r)
+trans-step s SynReceived e Rst now iss src dst r a = grind (e, refl-step SynReceived, challenge-state s now src dst r)
+trans-step s Established e Plain now iss src dst r a = grind (e, refl-step Established, challenge-state s now src dst r)
+trans-step s Established e Psh now iss src dst r a = grind (e, refl-step Established, challenge-state s now src dst r)
+trans-step s Established e Syn now iss src dst r a = grind (e, refl-step Established, challenge-state s now src dst r)
+trans-step s Established e Fin now iss src dst r a = grind (e, refl-step Established, challenge-state s now src dst r)
+trans-step s Established e Rst now iss src dst r a = grind (e, refl-step Established, challenge-state s now src dst r)
+trans-step s FinWait1 e Plain now iss src dst r a = grind (e, refl-step FinWait1, challenge-state s now src dst r)
+trans-step s FinWait1 e Psh now iss src dst r a = grind (e, refl-step FinWait1, challenge-state s now src dst r)
+trans-step s FinWait1 e Syn now iss src dst r a = grind (e, refl-step FinWait1, challenge-state s now src dst r)
+trans-step s FinWait1 e Fin now iss src dst r a = grind (e, refl-step FinWait1, challenge-state s now src dst r)
+trans-step s FinWait1 e Rst now iss src dst r a = grind (e, refl-step FinWait1, challenge-state s now src dst r)
+trans-step s FinWait2 e Plain now iss src dst r a = grind (e, refl-step FinWait2, challenge-state s now src dst r)
+trans-step s FinWait2 e Psh now iss src dst r a = grind (e, refl-step FinWait2, challenge-state s now src dst r)
+trans-step s FinWait2 e Syn now iss src dst r a = grind (e, refl-step FinWait2, challenge-state s now src dst r)
+trans-step s FinWait2 e Fin now iss src dst r a = grind (e, refl-step FinWait2, challenge-state s now src dst r)
+trans-step s FinWait2 e Rst now iss src dst r a = grind (e, refl-step FinWait2, challenge-state s now src dst r)
+trans-step s CloseWait e Plain now iss src dst r a = grind (e, refl-step CloseWait, challenge-state s now src dst r)
+trans-step s CloseWait e Psh now iss src dst r a = grind (e, refl-step CloseWait, challenge-state s now src dst r)
+trans-step s CloseWait e Syn now iss src dst r a = grind (e, refl-step CloseWait, challenge-state s now src dst r)
+trans-step s CloseWait e Fin now iss src dst r a = grind (e, refl-step CloseWait, challenge-state s now src dst r)
+trans-step s CloseWait e Rst now iss src dst r a = grind (e, refl-step CloseWait, challenge-state s now src dst r)
+trans-step s Closing e Plain now iss src dst r a = grind (e, refl-step Closing, challenge-state s now src dst r)
+trans-step s Closing e Psh now iss src dst r a = grind (e, refl-step Closing, challenge-state s now src dst r)
+trans-step s Closing e Syn now iss src dst r a = grind (e, refl-step Closing, challenge-state s now src dst r)
+trans-step s Closing e Fin now iss src dst r a = grind (e, refl-step Closing, challenge-state s now src dst r)
+trans-step s Closing e Rst now iss src dst r a = grind (e, refl-step Closing, challenge-state s now src dst r)
+trans-step s LastAck e Plain now iss src dst r a = grind (e, refl-step LastAck, challenge-state s now src dst r)
+trans-step s LastAck e Psh now iss src dst r a = grind (e, refl-step LastAck, challenge-state s now src dst r)
+trans-step s LastAck e Syn now iss src dst r a = grind (e, refl-step LastAck, challenge-state s now src dst r)
+trans-step s LastAck e Fin now iss src dst r a = grind (e, refl-step LastAck, challenge-state s now src dst r)
+trans-step s LastAck e Rst now iss src dst r a = grind (e, refl-step LastAck, challenge-state s now src dst r)
+trans-step s TimeWait e Plain now iss src dst r a = grind (e, refl-step TimeWait, challenge-state s now src dst r)
+trans-step s TimeWait e Psh now iss src dst r a = grind (e, refl-step TimeWait, challenge-state s now src dst r)
+trans-step s TimeWait e Syn now iss src dst r a = grind (e, refl-step TimeWait, challenge-state s now src dst r)
+trans-step s TimeWait e Fin now iss src dst r a = grind (e, refl-step TimeWait, challenge-state s now src dst r)
+trans-step s TimeWait e Rst now iss src dst r a = grind (e, refl-step TimeWait, challenge-state s now src dst r)
+
+pub transition-step : (s : Sock) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr) (c : Control) (a : Acked)
+  → rfc_step s.state (transition s now iss src dst r c a).0.state ≡ true
+transition-step s now iss src dst r c a = trans-step s s.state refl c now iss src dst r a
+
+pub take_ack-state : (s : Sock) (now : ℕ) (r : TcpRepr) (plen : ℕ) (a : Acked)
+  → (take_ack s now r plen a).state ≡ s.state
+take_ack-state s now r plen a = grind
+
+
+pub data_with-state : (s : Sock) (asm : List Contig) (o : Option ℕ) (now : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (part : List ℕ) (off : ℕ) → (data_with s asm o now src dst r part off).0.state ≡ s.state
+data_with-state s asm None now src dst r part off = refl
+data_with-state s asm (Some c) now src dst r part off = grind
+
+pub take_data-state : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ) (start len off : ℕ)
+  → (take_data s now src dst r p start len off).0.state ≡ s.state
+take_data-state s now src dst r p start len off =
+  grind (data_with-state s _ _ now src dst r (drop start (take (start + len) p)) off)
+
+pub after_trans-step : (st : State) (t0 : Sock) (o : Option (Option Outgoing)) → rfc_step st t0.state ≡ true
+  → (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ) (a : Acked) (start len off : ℕ)
+  → rfc_step st (after_trans (t0, o) now src dst r p a start len off).0.state ≡ true
+after_trans-step st t0 (Some reply) e now src dst r p a start len off = e
+after_trans-step st t0 None e now src dst r p a start len off =
+  grind (e, take_data-state (take_ack t0 now r (length p) a) now src dst r p start len off,
+         take_ack-state t0 now r (length p) a)
+
+pub after_admit-step : (s0 : Sock) (ad : Admit Outgoing) (ws now iss : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (p : List ℕ) → rfc_step s0.state (after_admit s0 ad ws now iss src dst r p).0.state ≡ true
+after_admit-step s0 (Stop reply) ws now iss src dst r p = refl-step s0.state
+after_admit-step s0 (Take start len off) ws now iss src dst r p =
+  after_trans-step s0.state
+    (transition s0 now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s0 r)).0
+    (transition s0 now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s0 r)).1
+    (transition-step s0 now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s0 r))
+    now src dst r p (acked s0 r) start len off
+
+pub after_check-step : (s0 : Sock) (o : Option (Option Outgoing)) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (p : List ℕ) → rfc_step s0.state (after_check (s0, o) now iss src dst r p).0.state ≡ true
+after_check-step s0 (Some reply) now iss src dst r p = refl-step s0.state
+after_check-step s0 None now iss src dst r p =
+  grind (admit-state s0 now src dst r (length p),
+         after_admit-step (admit s0 now src dst r (length p)).0 (admit s0 now src dst r (length p)).1 (next_ack s0)
+           now iss src dst r p)
+
+-- A segment changes the state by one arc of RFC 9293's diagram, whatever the peer sends.
+pub process-step : (s : Sock) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ)
+  → rfc_step s.state (process s now iss src dst r p).0.state ≡ true
+process-step s now iss src dst r p =
+  grind (check_ack-state s now src dst r (length p),
+         after_check-step (check_ack s now src dst r (length p)).0 (check_ack s now src dst r (length p)).1
+           now iss src dst r p)
+
+pub close-at : (st : State) → rfc_step st (closed_state st) ≡ true
+close-at Closed = refl
+close-at Listen = refl
+close-at SynSent = refl
+close-at SynReceived = refl
+close-at Established = refl
+close-at FinWait1 = refl
+close-at FinWait2 = refl
+close-at CloseWait = refl
+close-at Closing = refl
+close-at LastAck = refl
+close-at TimeWait = refl
+
+pub close-step : (s : Sock) → rfc_step s.state (close s).state ≡ true
+close-step s = close-at s.state
+
+
+pub body-state : (s : Sock) (now ip_mtu : ℕ) (r : TcpRepr) → (body s now ip_mtu r).0.state ≡ s.state
+body-state s now ip_mtu r = grind
+
+pub sent-state : (s : Sock) (now : ℕ) (r : TcpRepr) (n : ℕ) (probe ka : Bool) → (sent s now r n probe ka).state ≡ s.state
+sent-state s now r n probe ka = grind
+
+pub built-state : (s : Sock) (t : Tuple) (now ip_mtu : ℕ) (r : TcpRepr) (can : Bool)
+  → (built (body s now ip_mtu r) t now ip_mtu can).0.state ≡ s.state
+built-state s t now ip_mtu r can =
+  grind (body-state s now ip_mtu r,
+         sent-state (body s now ip_mtu r).0 now
+           (with_mss (body s now ip_mtu r).0 ip_mtu
+              (alive (body s now ip_mtu r).0 now (body s now ip_mtu r).1 (body s now ip_mtu r).2))
+           (length (alive_payload (body s now ip_mtu r).0 now (body s now ip_mtu r).1 (body s now ip_mtu r).2))
+           (body s now ip_mtu r).3
+           (is_keep_alive (body s now ip_mtu r).0 now (body s now ip_mtu r).1 (body s now ip_mtu r).2))
+
+pub expire-or : (s : Sock) (now : ℕ) → ((expire s now).state ≡ s.state) ⊎ ((expire s now).state ≡ Closed)
+expire-or s now =
+  elim (bool-cases (timed_out (stamped s now) now)) [
+    inl h ↦ inr (grind (h))
+  | inr h ↦ inl (grind (h)) ]
+
+pub dispatch_on-or : (s : Sock) (t : Tuple) (now ip_mtu : ℕ) (can : Bool)
+  → ((dispatch_on s t now ip_mtu can).0.state ≡ s.state) ⊎ ((dispatch_on s t now ip_mtu can).0.state ≡ Closed)
+dispatch_on-or s t now ip_mtu can =
+  elim (bool-cases (wants_to_send s now ip_mtu)) [
+    inl w ↦ inl (grind (w, built-state s t now ip_mtu
+                              (segment t.local_port t.remote_port s.remote_last_seq (next_ack s) (scaled_window s)) can))
+  | inr w ↦
+      elim (bool-cases (should_close s.timer now)) [
+        inl c ↦ inr (grind (w, c))
+      | inr c ↦ inl (grind (w, c)) ] ]
+
+pub dispatch_to-step : (s : Sock) (o : Option Tuple) (now ip_mtu : ℕ) (has can : Bool)
+  → rfc_step s.state (dispatch_to s o now ip_mtu has can).0.state ≡ true
+dispatch_to-step s None now ip_mtu has can = refl-step s.state
+dispatch_to-step s (Some t) now ip_mtu has can =
+  elim (bool-cases has) [
+    inl h ↦
+      elim (expire-or s now) [
+        inl e ↦
+          elim (dispatch_on-or (expire s now) t now ip_mtu can) [
+            inl d ↦ grind (h, e, d, refl-step s.state)
+          | inr d ↦ grind (h, d) ]
+      | inr e ↦
+          elim (dispatch_on-or (expire s now) t now ip_mtu can) [
+            inl d ↦ grind (h, e, d)
+          | inr d ↦ grind (h, d) ] ]
+  | inr h ↦ grind (h) ]
+
+-- Sending, and the timers, change the state only to CLOSED.
+pub dispatch-step : (s : Sock) (now ip_mtu : ℕ) (has can : Bool)
+  → rfc_step s.state (dispatch s now ip_mtu has can).0.state ≡ true
+dispatch-step s now ip_mtu has can = dispatch_to-step s s.tuple now ip_mtu has can
+

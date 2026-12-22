@@ -1,0 +1,212 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Why the checksum with vectors is the one's complement sum: the fold of `add1` over the words is the plain sum of the
+-- words, reduced once (`norm`), and the lanes after the vector loop, with the bytes after them, have that plain sum.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, take, true, ℕ, ⊤,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr, refl
+from native.List use get_or, replicate, elements, lengths
+from Rattle.core.specs.Numbers.Simd use u8, u32, map, zip_with
+from Rattle.smoltcp.specs use add1, fold, sum, weight, flip, weights, norm, widened, step, cols
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+-- Every byte is below 256.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes m = (i : ℕ) → get_or m i 0 < 256
+
+-- Every lane is at most `k`.
+abbrev pub Below : ℕ → List ℕ → Type 0
+Below k a = (i : ℕ) → get_or a i 0 ≤ k
+
+pub bytes-tail : (x : ℕ) (r : List ℕ) → Bytes (x ∷ r) → Bytes r
+bytes-tail x r h i = h (suc i)
+
+pub bytes-head : (x : ℕ) (r : List ℕ) → Bytes (x ∷ r) → x < 256
+bytes-head x r h = h zero
+
+-- ---- The fold is the plain sum, reduced
+
+pub add1-norm : (t w : ℕ) → w ≤ 65535 → add1 (norm t) w ≡ norm (t + w)
+add1-norm zero zero h = refl
+add1-norm zero (suc w) h =
+  let e : w % 65535 ≡ w = omega in
+  let f : ltb 65535 (suc w) ≡ false = grind (h) in
+  grind (e, f)
+add1-norm (suc t) w h =
+  let n1 : norm (suc t) ≡ t % 65535 + 1 = grind in
+  let n2 : norm (suc t + w) ≡ (t + w) % 65535 + 1 = grind in
+  elim (bool-cases (ltb 65535 (t % 65535 + 1 + w))) [
+    inl big ↦
+      let lt : 65535 < t % 65535 + 1 + w = grind (big) in
+      let m : t % 65535 + 1 + w - 65535 ≡ (t + w) % 65535 + 1 = omega in
+      grind (n1, n2, big, m)
+  | inr small ↦
+      let le : t % 65535 + 1 + w ≤ 65535 = grind (small) in
+      let m : t % 65535 + 1 + w ≡ (t + w) % 65535 + 1 = omega in
+      grind (n1, n2, small, m)
+  ]
+
+abbrev pub pend : Option ℕ → ℕ
+pend None = 0
+pend (Some h) = 256 * h
+
+abbrev pub par : Option ℕ → ℕ
+par None = 0
+par (Some h) = 1
+
+pub fold-norm : (m : List ℕ) (t : ℕ) (h : Option ℕ) → Bytes m → pend h ≤ 65280
+  → fold (norm t) h m ≡ norm (t + pend h + weights (par h) m)
+fold-norm [] t None b p = grind
+fold-norm [] t (Some h) b p = grind (add1-norm t (256 * h) (omega only p))
+fold-norm (x ∷ r) t None b p =
+  let lt : x < 256 = bytes-head x r b in
+  grind (fold-norm r t (Some x) (bytes-tail x r b) (omega only lt))
+fold-norm (x ∷ r) t (Some h) b p =
+  let lt : x < 256 = bytes-head x r b in
+  let s : add1 (norm t) (256 * h + x) ≡ norm (t + (256 * h + x)) = add1-norm t (256 * h + x) (omega only (lt, p)) in
+  grind (s, fold-norm r (t + (256 * h + x)) None (bytes-tail x r b) (omega))
+
+pub sum-norm : (m : List ℕ) → Bytes m → sum m ≡ norm (weights 0 m)
+sum-norm m b = grind (fold-norm m 0 None b (omega))
+
+-- ---- Sums of parts
+
+pub flip-flip : (p : ℕ) → p ≤ 1 → flip (flip p) ≡ p
+flip-flip zero h = refl
+flip-flip (suc zero) h = refl
+flip-flip (suc (suc p)) h = absurd (omega only h)
+
+-- An even number of bytes from the front, and the rest.
+pub weights-split : (l : List ℕ) (n p : ℕ) → p ≤ 1 → weights p l ≡ weights p (take (2 * n) l) + weights p (drop (2 * n) l)
+weights-split l zero p h = grind
+weights-split [] (suc n) p h = grind
+weights-split (x ∷ []) (suc n) p h =
+  let two : 2 * suc n ≡ suc (suc (2 * n)) = omega in
+  grind (two)
+weights-split (x ∷ y ∷ r) (suc n) p h =
+  let back : flip (flip p) ≡ p = flip-flip p h in
+  let two : 2 * suc n ≡ suc (suc (2 * n)) = omega in
+  grind (back, two, weights-split r n p h)
+
+pub drop-drop : (m : List ℕ) (a b : ℕ) → drop a (drop b m) ≡ drop (b + a) m
+drop-drop m a zero = grind
+drop-drop [] a (suc b) = grind
+drop-drop (x ∷ r) a (suc b) = grind (drop-drop r a b)
+
+pub widen-byte : (y : ℕ) → y < 256 → u32.from_number (u8.to_number y) ≡ y
+widen-byte y h =
+  let e : y % 4294967296 ≡ y = omega in
+  grind (e)
+
+-- Adding a block of bytes to the lanes adds its plain sum, when no lane goes past 32 bits.
+pub weights-step : (a b : List ℕ) (k p : ℕ) → length a ≡ length b → Bytes b → Below k a → k + 255 < 4294967296
+  → weights p (step a b) ≡ weights p a + weights p b
+unfolding std.List.zip_with
+weights-step [] [] k p e bb ba lt = grind
+weights-step [] (y ∷ b) k p e bb ba lt = absurd (grind only (e))
+weights-step (x ∷ a) [] k p e bb ba lt = absurd (grind only (e))
+weights-step (x ∷ a) (y ∷ b) k p e bb ba lt =
+  let ly : y < 256 = bytes-head y b bb in
+  let lx : x ≤ k = ba zero in
+  let w : u32.from_number (u8.to_number y) ≡ y = widen-byte y ly in
+  let s : (x + y) % 4294967296 ≡ x + y = omega in
+  grind (w, s, weights-step a b k (flip p) (grind (e)) (bytes-tail y b bb) (λ i. ba (suc i)) lt)
+
+pub below-step : (a b : List ℕ) (k : ℕ) → Bytes b → Below k a → k + 255 < 4294967296 → Below (k + 255) (step a b)
+unfolding std.List.zip_with
+below-step [] b k bb ba lt i = grind
+below-step (x ∷ a) [] k bb ba lt i = grind
+below-step (x ∷ a) (y ∷ b) k bb ba lt zero =
+  let ly : y < 256 = bytes-head y b bb in
+  let lx : x ≤ k = ba zero in
+  let w : u32.from_number (u8.to_number y) ≡ y = widen-byte y ly in
+  let s : (x + y) % 4294967296 ≡ x + y = omega in
+  let le : x + y ≤ k + 255 = omega in
+  grind (w, s, le)
+below-step (x ∷ a) (y ∷ b) k bb ba lt (suc i) =
+  grind (below-step a b k (bytes-tail y b bb) (λ j. ba (suc j)) lt i)
+
+pub length-step : (a b : List ℕ) → length a ≡ length b → length (step a b) ≡ length a
+unfolding std.List.zip_with
+length-step [] [] e = grind
+length-step [] (y ∷ b) e = absurd (grind only (e))
+length-step (x ∷ a) [] e = absurd (grind only (e))
+length-step (x ∷ a) (y ∷ b) e = grind (length-step a b (grind (e)))
+
+pub below-replicate : (n i : ℕ) → get_or (replicate n 0) i 0 ≤ 0
+unfolding replicate
+below-replicate zero i = grind
+below-replicate (suc n) zero = grind
+below-replicate (suc n) (suc i) = grind (below-replicate n i)
+
+pub length-replicate32 : length {A = ℕ} (replicate 32 0) ≡ 32
+unfolding replicate
+length-replicate32 = refl
+
+pub bytes-block : (m : List ℕ) (k : ℕ) → Bytes m → Bytes (take 32 (drop k m))
+bytes-block m k b i = grind (elements, lengths, b (k + i))
+
+-- The lanes have 32 places, each at most 255 for each block.
+pub cols-shape : (m : List ℕ) (c : ℕ) → Bytes m → 32 * c ≤ length m → c ≤ 16777215
+  → (length (cols c m) ≡ 32) × Below (255 * c) (cols c m)
+cols-shape m zero b l s = (grind (length-replicate32), λ i. grind (below-replicate 32 i))
+cols-shape m (suc c) b l s =
+  let before = cols-shape m c b (omega only l) (omega only s) in
+  let blk : Bytes (take 32 (drop (32 * c) m)) = bytes-block m (32 * c) b in
+  let len : length (take 32 (drop (32 * c) m)) ≡ 32 = grind (lengths, l) in
+  ( grind (length-step (cols c m) (take 32 (drop (32 * c) m)) (grind (before.0, len)), before.0)
+  , λ i. grind (below-step (cols c m) (take 32 (drop (32 * c) m)) (255 * c) blk before.1 (omega only s) i) )
+
+pub weights-zero : (n p : ℕ) → weights p (replicate n 0) ≡ 0
+unfolding replicate
+weights-zero zero p = grind
+weights-zero (suc n) p = grind (weights-zero n (flip p))
+
+-- The lanes after `c` blocks, and the bytes after the blocks, have the plain sum of all the bytes.
+pub cols-weights : (m : List ℕ) (c : ℕ) → Bytes m → 32 * c ≤ length m → c ≤ 16777215
+  → weights 0 (cols c m) + weights 0 (drop (32 * c) m) ≡ weights 0 m
+cols-weights m zero b l s = grind (weights-zero 32 0)
+cols-weights m (suc c) b l s =
+  let before = cols-shape m c b (omega only l) (omega only s) in
+  let blk : Bytes (take 32 (drop (32 * c) m)) = bytes-block m (32 * c) b in
+  let len : length (take 32 (drop (32 * c) m)) ≡ 32 = grind (lengths, l) in
+  let st = weights-step (cols c m) (take 32 (drop (32 * c) m)) (255 * c) 0 (grind (before.0, len)) blk before.1
+             (omega only s) in
+  let sp = weights-split (drop (32 * c) m) 16 0 (omega) in
+  let e : 32 * c + 32 ≡ 32 * suc c = omega in
+  let dd : drop 32 (drop (32 * c) m) ≡ drop (32 * suc c) m = grind (drop-drop m 32 (32 * c), e) in
+  let ih = cols-weights m c b (omega only l) (omega only s) in
+  grind (st, sp, dd, ih)
+
+-- One byte more, at place `j`.
+pub weights-cons-at : (l : List ℕ) (j p : ℕ) → j < length l
+  → weights p (drop j l) ≡ get_or l j 0 * weight p + weights (flip p) (drop (j + 1) l)
+weights-cons-at [] j p h = absurd (omega only h)
+weights-cons-at (x ∷ r) zero p h = grind
+weights-cons-at (x ∷ r) (suc j) p h =
+  let e : suc j + 1 ≡ suc (j + 1) = omega in
+  grind (e, weights-cons-at r j p (omega only h))
+
+pub parity : (j : ℕ) → (j % 2 ≡ 0) ⊎ (j % 2 ≡ 1)
+parity j = let c : (j % 2 ≡ 0) ⊎ (j % 2 ≡ 1) = omega in c
+
+pub flip-mod : (j : ℕ) → flip (j % 2) ≡ (j + 1) % 2
+flip-mod j = elim (parity j) [
+    inl z ↦ let e : (j + 1) % 2 ≡ 1 = omega only (z) in grind (z, e)
+  | inr o ↦ let e : (j + 1) % 2 ≡ 0 = omega only (o) in grind (o, e)
+  ]
+
+pub weights-at : (l : List ℕ) (j : ℕ) → j < length l
+  → weights (j % 2) (drop j l) ≡ get_or l j 0 * weight (j % 2) + weights ((j + 1) % 2) (drop (j + 1) l)
+weights-at l j h = grind (weights-cons-at l j (j % 2) h, flip-mod j)
+
+pub weights-end : (l : List ℕ) (j p : ℕ) → length l ≤ j → weights p (drop j l) ≡ 0
+weights-end [] j p h = grind
+weights-end (x ∷ r) zero p h = absurd (omega only h)
+weights-end (x ∷ r) (suc j) p h = grind (weights-end r j p (omega only h))

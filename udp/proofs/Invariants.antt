@@ -1,0 +1,16 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.udp.crate.given use put-given
+from Rattle.storage.specs use copy
+from RattleGenerated.Prelude use length, ◌≡◌, ◌≤◌, ◌-◌, ℕ
+
+abbrev pub put {𝓁} : put-given {𝓁, _}
+put = record {
+  loop-k = λ now. (now.data.old ≡ copy now.args.data.old 0 now.bytes.now 0 now.k) × (now.k ≤ length now.bytes.now)
+                  × (length now.bytes.now ≤ length now.args.data.old);
+  loop-k-measure = λ now. length now.bytes - now.k;
+}

@@ -1,0 +1,20 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, lengths, elements
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ◌+◌, ◌≡◌, ℕ, refl
+from native.List use replicate
+from Rattle.packet.specs use Slot, blank
+
+pub replicate-snoc : (k : ℕ) (x : Slot) → replicate k x ++ (x ∷ []) ≡ replicate (k + 1) x
+unfolding replicate
+replicate-snoc zero x = refl
+replicate-snoc (suc k) x = grind (replicate-snoc k x)
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, replicate-snoc)

@@ -1,0 +1,134 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! An echo over a loopback device: a TCP connection, a UDP datagram and a ping go out through an `Interface` on
+//! Ethernet, with ARP, and come back. It also answers a ping in place, and proves what the answer is: the reply that
+//! the request asks for, with its checksum.
+
+#![targets("x86_64-linux")]
+
+use smoltcp::{Icmpv4Repr, IpAddress};
+use iface::{Interface, Loopback, Medium, SocketSet};
+use packet::PacketBuffer;
+use udp::{IpEndpoint, IpListenEndpoint, UdpMetadata};
+
+ghost { from Rattle.smoltcp.specs use Icmpv4Repr as Echo, parse_icmpv4, emit_icmpv4 };
+
+/// Turns an ICMPv4 echo request into its reply, in the same buffer. The contract says that `true` means the bytes
+/// were a valid request, and are now what the emitter writes for the reply with the same identifier and number.
+#[total]
+pub fn answer_ping(packet: &mut [u8]) -> bool
+    ensures {
+        result ≡ true →
+          ((r : Echo) × (parse_icmpv4 packet.old ≡ Ok (r, 8)) × (r.request ≡ true)
+            × (packet.new ≡ emit_icmpv4 packet.old
+                 (record { request = false; ident = r.ident; seq_no = r.seq_no })))
+    }
+    ensures same { result ≡ false → packet.new ≡ packet.old }
+{
+    let request = match Icmpv4Repr::parse(packet) {
+        Ok((r, _)) => r,
+        Err(_) => return false,
+    };
+    if !request.request {
+        return false;
+    }
+    let reply = Icmpv4Repr { request: false, ident: request.ident, seq_no: request.seq_no };
+    reply.emit(packet).is_ok()
+}
+
+const ME: u32 = 0x0a000001;
+
+fn first(buf: &[u8], n: usize) -> Vec<u8> {
+    if n <= buf.len() { buf[..n].to_vec() } else { Vec::new() }
+}
+
+/// Echoes a greeting over TCP: a server on port 7 and a client from port 49152, through the interface and the
+/// device. The answer is what the client read back.
+fn tcp_echo(iface: &mut Interface, device: &mut Loopback) -> Vec<u8> {
+    let mut sockets = SocketSet::new();
+    let mut server = tcp::Socket::new(vec![0u8; 1024], vec![0u8; 1024]).unwrap();
+    server.listen(None, 7).unwrap();
+    let server = sockets.add_tcp(server).index;
+    let client = sockets.add_tcp(tcp::Socket::new(vec![0u8; 1024], vec![0u8; 1024]).unwrap()).index;
+    iface.connect(&mut sockets, client, IpAddress::Ipv4(ME), 7, 49152).unwrap();
+
+    let mut sent = false;
+    let mut echoed: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 256];
+    let mut now: u64 = 0;
+    while now < 2_000_000 && echoed.len() < 13 {
+        iface.poll(now, device, &mut sockets);
+        if client >= sockets.tcp.len() || server >= sockets.tcp.len() {
+            break;
+        }
+        if !sent && sockets.tcp[client].may_send() {
+            sockets.tcp[client].send_slice(b"hello, world!").unwrap();
+            sent = true;
+        }
+        if sockets.tcp[server].can_recv() {
+            let n = sockets.tcp[server].recv_slice(&mut buf).unwrap();
+            sockets.tcp[server].send_slice(&first(&buf, n)).unwrap();
+        }
+        if sockets.tcp[client].can_recv() {
+            let n = sockets.tcp[client].recv_slice(&mut buf).unwrap();
+            echoed.extend_from_slice(&first(&buf, n));
+        }
+        now = now + 10_000;
+    }
+    echoed
+}
+
+#[unconfined]
+fn main() {
+    let mut device = Loopback::new(Medium::Ethernet);
+    let mut iface = Interface::new(Medium::Ethernet, 0x020000000001, 7, 0).unwrap();
+    iface.add_ipv4_addr(ME, 24);
+    println!("tcp: {}", String::from_utf8(tcp_echo(&mut iface, &mut device)).unwrap());
+
+    // A UDP socket on port 7, and one that sends to it.
+    let mut sockets = SocketSet::new();
+    let mut u7 = udp::Socket::new(PacketBuffer::new(4, vec![0u8; 256]), PacketBuffer::new(4, vec![0u8; 256]));
+    u7.bind(IpListenEndpoint { addr: None, port: 7 }).unwrap();
+    let u7 = sockets.add_udp(u7).index;
+    let mut u9 = udp::Socket::new(PacketBuffer::new(4, vec![0u8; 256]), PacketBuffer::new(4, vec![0u8; 256]));
+    u9.bind(IpListenEndpoint { addr: None, port: 9000 }).unwrap();
+    let to7 = UdpMetadata { endpoint: IpEndpoint { addr: IpAddress::Ipv4(ME), port: 7 }, local_address: None };
+    u9.send_slice(b"datagram", to7).unwrap();
+    let u9 = sockets.add_udp(u9).index;
+
+    // A ping, which the interface answers by itself.
+    let mut ping = icmp::Socket::new(PacketBuffer::new(4, vec![0u8; 256]), PacketBuffer::new(4, vec![0u8; 256]));
+    ping.bind(icmp::Endpoint::Ident(0x1234)).unwrap();
+    let request = icmp::message(&Icmpv4Repr { request: true, ident: 0x1234, seq_no: 1 }, b"ping");
+    ping.send_slice(&request, IpAddress::Ipv4(ME)).unwrap();
+    let ping = sockets.add_icmp(ping).index;
+
+    let mut buf = vec![0u8; 256];
+    let mut now: u64 = 3_000_000;
+    while now < 3_100_000 {
+        iface.poll(now, &mut device, &mut sockets);
+        if u7 < sockets.udp.len() && sockets.udp[u7].can_recv() {
+            let (n, from) = sockets.udp[u7].recv_slice(&mut buf).unwrap();
+            let back = UdpMetadata { endpoint: from.endpoint, local_address: None };
+            sockets.udp[u7].send_slice(&first(&buf, n), back).unwrap();
+        }
+        now = now + 10_000;
+    }
+    if u9 < sockets.udp.len() && sockets.udp[u9].can_recv() {
+        let (n, from) = sockets.udp[u9].recv_slice(&mut buf).unwrap();
+        println!("udp: {} from port {}", String::from_utf8(first(&buf, n)).unwrap(), from.endpoint.port);
+    }
+    // The socket takes every echo message with its identifier: its own request, which came back, then the reply.
+    while ping < sockets.icmp.len() && sockets.icmp[ping].can_recv() {
+        let (n, _from) = sockets.icmp[ping].recv_slice(&mut buf).unwrap();
+        match icmp::parse_echo(&first(&buf, n)) {
+            Some(r) => println!("icmp: {} ident {:x}, seq {}", if r.request { "request" } else { "reply" }, r.ident, r.seq_no),
+            None => println!("icmp: something else"),
+        }
+    }
+    println!("neighbours: {}", iface.neighbors().len());
+
+    let mut packet = request.clone();
+    println!("answer_ping: {}", answer_ping(&mut packet));
+}

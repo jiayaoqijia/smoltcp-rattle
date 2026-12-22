@@ -1,0 +1,624 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Where the bytes go. The send buffer's byte `i` is the byte at sequence number `local_seq_no + i`, and the receive
+-- buffer's byte `i` the peer's byte at `remote_seq_no + i`. `recv_slice` gives the first bytes of the receive buffer and
+-- moves `remote_seq_no` past them; `send_slice` puts the first bytes of the caller's slice after those already queued;
+-- and each segment that `dispatch` sends carries the bytes of the send buffer at its sequence numbers, the first time
+-- and every time it is sent again. `fits` is the ring buffer's own invariant, which every `RingBuffer` keeps.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use min, drop, take, length, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌∷◌, [], Bool, List, None, Option, Some, Ok, Err,
+    Result, cond, eqb, false, true, not, ℕ, ◌≡◌, ◌⊎◌, inl, inr, refl
+from native.List use lengths, elements, get_or
+from Rattle.smoltcp.specs use TcpRepr
+from Rattle.storage.specs use Contig, write_unallocated, enqueue_unallocated, add_then_remove_front, index, Ring, contents, window, allocated, used_size, enqueue_slice, dequeue_slice
+from Rattle.storage.specs.Lemmas.Contents use fits, allocated-contents, read-length, dequeue_slice-bytes,
+    dequeue_slice-contents, dequeue_slice-size, dequeue_slice-fits, enqueue_slice-contents, enqueue_slice-size,
+    enqueue_slice-fits, list-ext, write_unallocated-contents, enqueue_unallocated-contents, slots, contents-slots,
+    write_unallocated-slots, write_unallocated-same, enqueue_unallocated-slots
+from Rattle.tcp.types use State, SendError, RecvError, SendInvalidState
+from Rattle.tcp.specs use Sock, Outgoing, Tuple, seq_add, seq_diff, recv_slice, recv_from, recv_error, send_slice,
+    queued, may_send, body, data_body, data_part, built, emitted, alive, alive_payload, is_keep_alive, with_mss,
+    dispatch, dispatch_to, dispatch_on, expire, expired, stamped, retransmitting, reset, segment, next_ack,
+    scaled_window, wants_to_send, should_close, is_closed, sent_syn, sends_data, syn_segment, data_flag, effective_mss,
+    probing, win_limit, Acked, check_in, check_ack, ack_range, challenge_ack_reply, admit, admit_in, admit_open,
+    refused, trans, transition, take_ack, take_data, data_with, enqueued, after_trans, after_admit, after_check, process,
+    fin_held, quash, acked, window_end, in_window, seq_gap, overlap_start, take_start, seq_min, seq_max
+from Rattle.tcp.crate.proofs.Transitions use bool-cases
+from Rattle.smoltcp.types use IpAddress, Control, Psh, Syn, Fin, Rst
+from Rattle.smoltcp.types use None as Plain
+from Rattle.tcp.types use Closed, Listen, SynSent, SynReceived, Established, FinWait1, FinWait2, CloseWait, Closing,
+    LastAck, TimeWait, Admit, Stop, Take
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- recv
+
+-- `recv_slice` gives the first `n` bytes that the peer sent and that are not yet read, in order, and only once: the
+-- buffer keeps the bytes after them, and `remote_seq_no` moves on by `n`.
+pub recv-bytes : (s : Sock) (d : List ℕ) → fits s.rx → recv_error s ≡ None
+  → ((recv_slice s d).2 ≡ Ok (dequeue_slice s.rx d).2)
+    × ((recv_slice s d).1 ≡ take (dequeue_slice s.rx d).2 (contents s.rx) ++ drop (dequeue_slice s.rx d).2 d)
+    × (contents (recv_slice s d).0.rx ≡ drop (dequeue_slice s.rx d).2 (contents s.rx))
+    × ((recv_slice s d).0.remote_seq_no ≡ seq_add s.remote_seq_no (dequeue_slice s.rx d).2)
+    × fits (recv_slice s d).0.rx
+recv-bytes s d f ok =
+  grind (ok, dequeue_slice-bytes s.rx d f, dequeue_slice-contents s.rx d f, dequeue_slice-fits s.rx d f)
+
+pub recv-amount : (s : Sock) (d : List ℕ) → fits s.rx
+  → ((dequeue_slice s.rx d).2 ≤ s.rx.length) × ((dequeue_slice s.rx d).2 ≤ length d)
+recv-amount s d f = dequeue_slice-size s.rx d f
+
+-- When it may not receive, it takes nothing.
+pub recv-refused : (s : Sock) (d : List ℕ) (e : RecvError) → recv_error s ≡ Some e
+  → recv_slice s d ≡ (s, d, Err e)
+recv-refused s d e refusal = grind (refusal)
+
+-- ---- send
+
+pub queued-tx : (s : Sock) (tx : Ring) (n : ℕ)
+  → ((queued s tx n).tx ≡ tx) × ((queued s tx n).local_seq_no ≡ s.local_seq_no)
+    × ((queued s tx n).remote_last_seq ≡ s.remote_last_seq) × ((queued s tx n).state ≡ s.state)
+queued-tx s tx n = grind
+
+-- `send_slice` queues the first `n` bytes of the slice after the bytes already queued, and says `n`; the bytes before
+-- them, and the sequence number of the first, stay. `n` fits the free part of the buffer.
+pub send-bytes : (s : Sock) (d : List ℕ) → fits s.tx → may_send s.state ≡ true
+  → ((send_slice s d).1 ≡ Ok (enqueue_slice s.tx d).1)
+    × (contents (send_slice s d).0.tx ≡ contents s.tx ++ take (enqueue_slice s.tx d).1 d)
+    × ((send_slice s d).0.local_seq_no ≡ s.local_seq_no)
+    × ((send_slice s d).0.state ≡ s.state)
+    × fits (send_slice s d).0.tx
+send-bytes s d f ok =
+  elim (bool-cases (eqb (enqueue_slice s.tx d).1 0)) [
+    inl z ↦ grind (ok, z, enqueue_slice-contents s.tx d f, enqueue_slice-fits s.tx d f)
+  | inr z ↦ grind (ok, z, enqueue_slice-contents s.tx d f, enqueue_slice-fits s.tx d f,
+                   queued-tx s (enqueue_slice s.tx d).0 (enqueue_slice s.tx d).1) ]
+
+pub send-amount : (s : Sock) (d : List ℕ) → fits s.tx
+  → ((enqueue_slice s.tx d).1 ≤ window s.tx) × ((enqueue_slice s.tx d).1 ≤ length d)
+send-amount s d f = enqueue_slice-size s.tx d f
+
+pub send-refused : (s : Sock) (d : List ℕ) → may_send s.state ≡ false → send_slice s d ≡ (s, Err SendInvalidState)
+send-refused s d refusal = grind (refusal)
+
+-- ---- dispatch
+
+pub seq_diff-self : (a : ℕ) → seq_diff a a ≡ 0
+seq_diff-self a = grind
+
+pub expire-tx : (s : Sock) (now : ℕ) → ((expire s now).tx ≡ s.tx) × ((expire s now).local_seq_no ≡ s.local_seq_no)
+expire-tx s now = grind
+
+pub allocated-bytes : (r : Ring) (off n : ℕ) → fits r
+  → allocated r off n ≡ take (length (allocated r off n)) (drop off (contents r))
+allocated-bytes r off n f =
+  grind (allocated-contents r off n f, read-length r.storage (index r off) (used_size r off n))
+
+pub data_body-bytes : (s : Sock) (now ip_mtu : ℕ) (r : TcpRepr) → fits s.tx → r.seq_number ≡ s.remote_last_seq
+  → (data_body (data_part s now ip_mtu r)).2
+    ≡ take (length (data_body (data_part s now ip_mtu r)).2)
+         (drop (seq_diff (data_body (data_part s now ip_mtu r)).1.seq_number s.local_seq_no) (contents s.tx))
+data_body-bytes s now ip_mtu r f at =
+  elim (bool-cases s.pending_fast_retransmit) [
+    inl fast ↦
+      grind (fast, seq_diff-self s.local_seq_no,
+             allocated-bytes s.tx 0 (min (effective_mss s ip_mtu) s.tx.length) f)
+  | inr slow ↦
+      grind (slow, at,
+             allocated-bytes s.tx (seq_diff s.remote_last_seq s.local_seq_no)
+               (min (cond (probing s now) 1 (win_limit s)) (effective_mss s ip_mtu)) f) ]
+
+pub body-bytes : (s : Sock) (now ip_mtu : ℕ) (r : TcpRepr) → fits s.tx → r.seq_number ≡ s.remote_last_seq
+  → (body s now ip_mtu r).2
+    ≡ take (length (body s now ip_mtu r).2) (drop (seq_diff (body s now ip_mtu r).1.seq_number s.local_seq_no) (contents s.tx))
+body-bytes s now ip_mtu r f at =
+  elim (bool-cases (is_closed s.state)) [
+    inl c ↦ grind (c)
+  | inr c ↦
+      elim (bool-cases (sent_syn s.state)) [
+        inl y ↦ grind (c, y)
+      | inr y ↦
+          elim (bool-cases (sends_data s.state)) [
+            inl d ↦ grind (c, y, d, data_body-bytes s now ip_mtu r f at)
+          | inr d ↦ grind (c, y, d) ] ] ]
+
+-- A segment carries the bytes at its sequence numbers, or it is a keep-alive: one byte of no meaning, at the sequence
+-- number before the next one to send, as RFC 9293 lets a keep-alive be.
+abbrev pub carries : Outgoing → ℕ → List ℕ → Type 0
+carries o first queue =
+  (o.payload ≡ take (length o.payload) (drop (seq_diff o.repr.seq_number first) queue)) ⊎ (o.payload ≡ 0 ∷ [])
+
+pub built-bytes : (b : Sock × TcpRepr × List ℕ × Bool) (t : Tuple) (now ip_mtu : ℕ) (can : Bool) (first : ℕ)
+  (queue : List ℕ) (o : Outgoing) → b.2 ≡ take (length b.2) (drop (seq_diff b.1.seq_number first) queue)
+  → (built b t now ip_mtu can).1 ≡ Some o → carries o first queue
+built-bytes b t now ip_mtu can first queue o h out =
+  elim (bool-cases can) [
+    inl able ↦
+      elim (bool-cases (is_keep_alive b.0 now b.1 b.2)) [
+        inl ka ↦ inr (grind (able, ka, out))
+      | inr ka ↦ inl (grind (able, ka, out, h)) ]
+  | inr able ↦ absurd (grind (able, out)) ]
+
+pub dispatch_on-bytes : (s : Sock) (t : Tuple) (now ip_mtu : ℕ) (can : Bool) (o : Outgoing) → fits s.tx
+  → (dispatch_on s t now ip_mtu can).1 ≡ Some o → carries o s.local_seq_no (contents s.tx)
+dispatch_on-bytes s t now ip_mtu can o f out =
+  elim (bool-cases (wants_to_send s now ip_mtu)) [
+    inl w ↦
+      built-bytes (body s now ip_mtu (segment t.local_port t.remote_port s.remote_last_seq (next_ack s) (scaled_window s)))
+        t now ip_mtu can s.local_seq_no (contents s.tx) o
+        (body-bytes s now ip_mtu (segment t.local_port t.remote_port s.remote_last_seq (next_ack s) (scaled_window s)) f
+           (grind))
+        (grind (w, out))
+  | inr w ↦ absurd (grind (w, out)) ]
+
+pub dispatch_to-bytes : (s : Sock) (u : Option Tuple) (now ip_mtu : ℕ) (has can : Bool) (o : Outgoing) → fits s.tx
+  → (dispatch_to s u now ip_mtu has can).1 ≡ Some o → carries o s.local_seq_no (contents s.tx)
+dispatch_to-bytes s None now ip_mtu has can o f out = absurd (grind (out))
+dispatch_to-bytes s (Some t) now ip_mtu has can o f out =
+  elim (bool-cases has) [
+    inl h ↦
+      let e = expire-tx s now in
+      let c = dispatch_on-bytes (expire s now) t now ip_mtu can o (grind (f, e)) (grind (h, out)) in
+      grind (c, e)
+  | inr h ↦ absurd (grind (h, out)) ]
+
+-- What `send_slice` queued goes out at its own sequence numbers: each segment that `dispatch` sends, the first time or
+-- again, carries the bytes of the send buffer from the place of its sequence number, or is a keep-alive.
+pub dispatch-bytes : (s : Sock) (now ip_mtu : ℕ) (has can : Bool) (o : Outgoing) → fits s.tx
+  → (dispatch s now ip_mtu has can).1 ≡ Some o → carries o s.local_seq_no (contents s.tx)
+dispatch-bytes s now ip_mtu has can o f out = dispatch_to-bytes s s.tuple now ip_mtu has can o f out
+
+-- ---- process
+
+-- The bytes that were readable stay readable, in front.
+abbrev pub grows : Ring → Ring → Type 0
+grows a b = (take (length (contents a)) (contents b) ≡ contents a) × fits b
+
+pub take-all : (l : List ℕ) → take (length l) l ≡ l
+take-all l = list-ext (take (length l) l) l (grind (lengths)) (λ i lt. grind (elements, lengths, lt))
+
+pub grows-same : (a b : Ring) → a ≡ b → fits a → grows a b
+grows-same a b e f = grind (e, f, take-all (contents a))
+
+pub challenge-rx : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  → (challenge_ack_reply s now src dst r).0.rx ≡ s.rx
+challenge-rx s now src dst r = grind
+
+pub ack_range-rx : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (a : ℕ)
+  → (ack_range s now src dst r a).0.rx ≡ s.rx
+ack_range-rx s now src dst r a = grind (challenge-rx s now src dst r)
+
+pub check_in-rx : (s : Sock) (st : State) (c : Control) (o : Option ℕ) (now : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (plen : ℕ) → (check_in s st c o now src dst r plen).0.rx ≡ s.rx
+check_in-rx s Closed Plain None now src dst r plen = grind
+check_in-rx s Closed Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closed Psh None now src dst r plen = grind
+check_in-rx s Closed Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closed Syn None now src dst r plen = grind
+check_in-rx s Closed Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closed Fin None now src dst r plen = grind
+check_in-rx s Closed Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closed Rst None now src dst r plen = grind
+check_in-rx s Closed Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Listen Plain None now src dst r plen = grind
+check_in-rx s Listen Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Listen Psh None now src dst r plen = grind
+check_in-rx s Listen Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Listen Syn None now src dst r plen = grind
+check_in-rx s Listen Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Listen Fin None now src dst r plen = grind
+check_in-rx s Listen Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Listen Rst None now src dst r plen = grind
+check_in-rx s Listen Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynSent Plain None now src dst r plen = grind
+check_in-rx s SynSent Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynSent Psh None now src dst r plen = grind
+check_in-rx s SynSent Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynSent Syn None now src dst r plen = grind
+check_in-rx s SynSent Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynSent Fin None now src dst r plen = grind
+check_in-rx s SynSent Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynSent Rst None now src dst r plen = grind
+check_in-rx s SynSent Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynReceived Plain None now src dst r plen = grind
+check_in-rx s SynReceived Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynReceived Psh None now src dst r plen = grind
+check_in-rx s SynReceived Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynReceived Syn None now src dst r plen = grind
+check_in-rx s SynReceived Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynReceived Fin None now src dst r plen = grind
+check_in-rx s SynReceived Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s SynReceived Rst None now src dst r plen = grind
+check_in-rx s SynReceived Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Established Plain None now src dst r plen = grind
+check_in-rx s Established Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Established Psh None now src dst r plen = grind
+check_in-rx s Established Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Established Syn None now src dst r plen = grind
+check_in-rx s Established Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Established Fin None now src dst r plen = grind
+check_in-rx s Established Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Established Rst None now src dst r plen = grind
+check_in-rx s Established Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait1 Plain None now src dst r plen = grind
+check_in-rx s FinWait1 Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait1 Psh None now src dst r plen = grind
+check_in-rx s FinWait1 Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait1 Syn None now src dst r plen = grind
+check_in-rx s FinWait1 Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait1 Fin None now src dst r plen = grind
+check_in-rx s FinWait1 Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait1 Rst None now src dst r plen = grind
+check_in-rx s FinWait1 Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait2 Plain None now src dst r plen = grind
+check_in-rx s FinWait2 Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait2 Psh None now src dst r plen = grind
+check_in-rx s FinWait2 Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait2 Syn None now src dst r plen = grind
+check_in-rx s FinWait2 Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait2 Fin None now src dst r plen = grind
+check_in-rx s FinWait2 Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s FinWait2 Rst None now src dst r plen = grind
+check_in-rx s FinWait2 Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s CloseWait Plain None now src dst r plen = grind
+check_in-rx s CloseWait Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s CloseWait Psh None now src dst r plen = grind
+check_in-rx s CloseWait Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s CloseWait Syn None now src dst r plen = grind
+check_in-rx s CloseWait Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s CloseWait Fin None now src dst r plen = grind
+check_in-rx s CloseWait Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s CloseWait Rst None now src dst r plen = grind
+check_in-rx s CloseWait Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closing Plain None now src dst r plen = grind
+check_in-rx s Closing Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closing Psh None now src dst r plen = grind
+check_in-rx s Closing Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closing Syn None now src dst r plen = grind
+check_in-rx s Closing Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closing Fin None now src dst r plen = grind
+check_in-rx s Closing Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s Closing Rst None now src dst r plen = grind
+check_in-rx s Closing Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s LastAck Plain None now src dst r plen = grind
+check_in-rx s LastAck Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s LastAck Psh None now src dst r plen = grind
+check_in-rx s LastAck Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s LastAck Syn None now src dst r plen = grind
+check_in-rx s LastAck Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s LastAck Fin None now src dst r plen = grind
+check_in-rx s LastAck Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s LastAck Rst None now src dst r plen = grind
+check_in-rx s LastAck Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s TimeWait Plain None now src dst r plen = grind
+check_in-rx s TimeWait Plain (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s TimeWait Psh None now src dst r plen = grind
+check_in-rx s TimeWait Psh (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s TimeWait Syn None now src dst r plen = grind
+check_in-rx s TimeWait Syn (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s TimeWait Fin None now src dst r plen = grind
+check_in-rx s TimeWait Fin (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+check_in-rx s TimeWait Rst None now src dst r plen = grind
+check_in-rx s TimeWait Rst (Some a) now src dst r plen = grind (ack_range-rx s now src dst r a)
+
+pub check_ack-rx : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (check_ack s now src dst r plen).0.rx ≡ s.rx
+check_ack-rx s now src dst r plen = check_in-rx s s.state r.control r.ack_number now src dst r plen
+
+pub refused-rx : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (refused s now src dst r plen).0.rx ≡ s.rx
+refused-rx s now src dst r plen = grind (challenge-rx s now src dst r)
+
+pub admit_open-rx : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (admit_open s now src dst r plen).0.rx ≡ s.rx
+admit_open-rx s now src dst r plen =
+  grind (refused-rx s now src dst r plen, refused-rx (record s { timer = _ }) now src dst r plen)
+
+pub admit_in-rx : (st : State) (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (admit_in st s now src dst r plen).0.rx ≡ s.rx
+admit_in-rx Closed s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx Listen s now src dst r plen = refl
+admit_in-rx SynSent s now src dst r plen = refl
+admit_in-rx SynReceived s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx Established s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx FinWait1 s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx FinWait2 s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx CloseWait s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx Closing s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx LastAck s now src dst r plen = admit_open-rx s now src dst r plen
+admit_in-rx TimeWait s now src dst r plen = admit_open-rx s now src dst r plen
+
+pub admit-rx : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen : ℕ)
+  → (admit s now src dst r plen).0.rx ≡ s.rx
+admit-rx s now src dst r plen = admit_in-rx s.state s now src dst r plen
+
+pub trans-rx : (s : Sock) (st : State) (c : Control) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr) (a : Acked)
+  → (trans s st c now iss src dst r a).0.rx ≡ s.rx
+trans-rx s Closed Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closed Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closed Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closed Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closed Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Listen Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Listen Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Listen Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Listen Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Listen Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynSent Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynSent Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynSent Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynSent Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynSent Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynReceived Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynReceived Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynReceived Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynReceived Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s SynReceived Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Established Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Established Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Established Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Established Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Established Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait1 Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait1 Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait1 Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait1 Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait1 Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait2 Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait2 Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait2 Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait2 Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s FinWait2 Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s CloseWait Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s CloseWait Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s CloseWait Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s CloseWait Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s CloseWait Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closing Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closing Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closing Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closing Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s Closing Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s LastAck Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s LastAck Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s LastAck Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s LastAck Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s LastAck Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s TimeWait Plain now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s TimeWait Psh now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s TimeWait Syn now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s TimeWait Fin now iss src dst r a = grind (challenge-rx s now src dst r)
+trans-rx s TimeWait Rst now iss src dst r a = grind (challenge-rx s now src dst r)
+
+pub transition-rx : (s : Sock) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr) (c : Control) (a : Acked)
+  → (transition s now iss src dst r c a).0.rx ≡ s.rx
+transition-rx s now iss src dst r c a = trans-rx s s.state c now iss src dst r a
+
+pub take_ack-rx : (s : Sock) (now : ℕ) (r : TcpRepr) (plen : ℕ) (a : Acked) → (take_ack s now r plen a).rx ≡ s.rx
+take_ack-rx s now r plen a = grind
+
+pub enqueued-grows : (rx : Ring) (c : ℕ) → fits rx → grows rx (enqueued rx c)
+enqueued-grows rx c f =
+  elim (bool-cases (eqb c 0)) [
+    inl z ↦ grows-same rx (enqueued rx c) (grind (z)) f
+  | inr z ↦ grind (z, enqueue_unallocated-contents rx c f) ]
+
+pub data_with-grows : (s : Sock) (asm : List Contig) (o : Option ℕ) (now : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (part : List ℕ) (off : ℕ) → fits s.rx → grows s.rx (data_with s asm o now src dst r part off).0.rx
+data_with-grows s asm None now src dst r part off f = grows-same s.rx s.rx refl f
+data_with-grows s asm (Some c) now src dst r part off f =
+  let w = write_unallocated-contents s.rx off part f in
+  let e = enqueued-grows (write_unallocated s.rx off part).0 c w.1 in
+  grind (w.0, e, w.1)
+
+pub take_data-grows : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ) (start len off : ℕ)
+  → fits s.rx → grows s.rx (take_data s now src dst r p start len off).0.rx
+take_data-grows s now src dst r p start len off f =
+  elim (bool-cases (eqb len 0)) [
+    inl z ↦ grows-same s.rx (take_data s now src dst r p start len off).0.rx (grind (z)) f
+  | inr z ↦
+      grind (z, data_with-grows s (add_then_remove_front s.assembler off len).0 (add_then_remove_front s.assembler off len).1
+                  now src dst r (drop start (take (start + len) p)) off f) ]
+
+pub after_trans-grows : (rx : Ring) (t0 : Sock) (o : Option (Option Outgoing)) → t0.rx ≡ rx → fits rx
+  → (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ) (a : Acked) (start len off : ℕ)
+  → grows rx (after_trans (t0, o) now src dst r p a start len off).0.rx
+after_trans-grows rx t0 (Some reply) e f now src dst r p a start len off = grows-same rx t0.rx (sym e) f
+after_trans-grows rx t0 None e f now src dst r p a start len off =
+  grind (e, take_ack-rx t0 now r (length p) a,
+         take_data-grows (take_ack t0 now r (length p) a) now src dst r p start len off
+           (grind (e, f, take_ack-rx t0 now r (length p) a)))
+
+pub after_admit-grows : (s0 : Sock) (ad : Admit Outgoing) (ws now iss : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (p : List ℕ) → fits s0.rx → grows s0.rx (after_admit s0 ad ws now iss src dst r p).0.rx
+after_admit-grows s0 (Stop reply) ws now iss src dst r p f = grows-same s0.rx s0.rx refl f
+after_admit-grows s0 (Take start len off) ws now iss src dst r p f =
+  after_trans-grows s0.rx
+    (transition s0 now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s0 r)).0
+    (transition s0 now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s0 r)).1
+    (transition-rx s0 now iss src dst r (fin_held (quash r.control) ws r.seq_number) (acked s0 r)) f
+    now src dst r p (acked s0 r) start len off
+
+pub after_check-grows : (s0 : Sock) (o : Option (Option Outgoing)) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr)
+  (p : List ℕ) → fits s0.rx → grows s0.rx (after_check (s0, o) now iss src dst r p).0.rx
+after_check-grows s0 (Some reply) now iss src dst r p f = grows-same s0.rx s0.rx refl f
+after_check-grows s0 None now iss src dst r p f =
+  grind (admit-rx s0 now src dst r (length p),
+         after_admit-grows (admit s0 now src dst r (length p)).0 (admit s0 now src dst r (length p)).1 (next_ack s0)
+           now iss src dst r p (grind (f, admit-rx s0 now src dst r (length p))))
+
+-- Whatever the peer sends, a segment takes no byte away from those that `recv_slice` would give: they stay in front,
+-- and what the segment adds comes after them.
+pub process-grows : (s : Sock) (now iss : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ) → fits s.rx
+  → grows s.rx (process s now iss src dst r p).0.rx
+process-grows s now iss src dst r p f =
+  grind (check_ack-rx s now src dst r (length p),
+         after_check-grows (check_ack s now src dst r (length p)).0 (check_ack s now src dst r (length p)).1
+           now iss src dst r p (grind (f, check_ack-rx s now src dst r (length p))))
+
+
+-- ---- The window
+
+abbrev pub w_os : ℕ → ℕ → ℕ
+w_os na sn = seq_max na sn
+
+abbrev pub w_start : ℕ → ℕ → ℕ → ℕ
+w_start na sn plen = min (seq_diff (w_os na sn) sn) plen
+
+abbrev pub w_len : ℕ → ℕ → ℕ → ℕ → ℕ
+w_len na we sn plen = min (seq_diff (seq_min we (seq_add sn plen)) (w_os na sn)) (plen - w_start na sn plen)
+
+abbrev pub w_off : ℕ → ℕ → ℕ
+w_off na sn = seq_diff (w_os na sn) na
+
+abbrev pub w_claim : ℕ → ℕ → ℕ → ℕ → Type 0
+w_claim na we sn plen =
+  (w_off na sn + w_len na we sn plen ≤ seq_gap we na) × (w_start na sn plen + w_len na we sn plen ≤ plen)
+  × ((w_len na we sn plen ≡ 0) ⊎ (seq_add sn (w_start na sn plen) ≡ seq_add na (w_off na sn)))
+
+-- The segment starts before `next_ack`: its first bytes are old, and the rest from `next_ack` on are new.
+pub window-before : (na we sn plen : ℕ) → na < 4294967296 → we < 4294967296 → sn < 4294967296 → plen < 2147483648
+  → seq_gap we na < 2147483648 → 2147483648 < seq_gap sn na
+  → in_window na we sn (seq_add sn plen) ≡ true → w_claim na we sn plen
+window-before na we sn plen a b c d w x inside =
+  let os : w_os na sn ≡ na = grind (a, c, x) in
+  let off : w_off na sn ≡ 0 = grind (os, a) in
+  let st : w_start na sn plen ≡ min (4294967296 - seq_gap sn na) plen = grind (os, a, c, x) in
+  let ln : w_len na we sn plen ≤ seq_gap we na = grind (os, a, b, c, d, w, x) in
+  grind (os, off, st, ln, a, b, c, d, x)
+
+-- The segment starts at `next_ack` or after it, in the window.
+pub window-after : (na we sn plen : ℕ) → na < 4294967296 → we < 4294967296 → sn < 4294967296 → plen < 2147483648
+  → seq_gap we na < 2147483648 → seq_gap sn na < 2147483648
+  → in_window na we sn (seq_add sn plen) ≡ true → w_claim na we sn plen
+window-after na we sn plen a b c d w x inside =
+  let os : w_os na sn ≡ sn = grind (a, c, x) in
+  let off : w_off na sn ≡ seq_gap sn na = grind (os, a, c, x) in
+  let st : w_start na sn plen ≡ 0 = grind (os, c) in
+  let early : (seq_gap sn na < seq_gap we na) ⊎ (plen ≡ 0) × (seq_gap sn na ≤ seq_gap we na) =
+    grind (inside, a, b, c, d, w, x) in
+  let ln : seq_gap sn na + w_len na we sn plen ≤ seq_gap we na = grind (os, st, early, a, b, c, d, w, x) in
+  grind (os, off, st, ln, a, c, x)
+
+-- Half the circle away from `next_ack` is in no window.
+pub window-half : (na we sn plen : ℕ) → na < 4294967296 → we < 4294967296 → sn < 4294967296 → plen < 2147483648
+  → seq_gap we na < 2147483648 → seq_gap sn na ≡ 2147483648
+  → in_window na we sn (seq_add sn plen) ≡ false
+window-half na we sn plen a b c d w x = grind (a, b, c, d, w, x)
+
+pub window-arith : (na we sn plen : ℕ) → na < 4294967296 → we < 4294967296 → sn < 4294967296 → plen < 2147483648
+  → seq_gap we na < 2147483648 → in_window na we sn (seq_add sn plen) ≡ true → w_claim na we sn plen
+window-arith na we sn plen a b c d w inside =
+  let cases : (seq_gap sn na < 2147483648) ⊎ ((seq_gap sn na ≡ 2147483648) ⊎ (2147483648 < seq_gap sn na)) = omega in
+  elim cases [
+    inl x ↦ window-after na we sn plen a b c d w x inside
+  | inr y ↦ elim y [
+      inl x ↦ absurd (grind (inside, window-half na we sn plen a b c d w x))
+    | inr x ↦ window-before na we sn plen a b c d w x inside ] ]
+
+pub next_ack-small : (s : Sock) → next_ack s < 4294967296
+next_ack-small s = grind
+
+pub window_end-small : (s : Sock) → window_end s < 4294967296
+window_end-small s = grind
+
+-- What `admit` lets in lies in the window that this socket advertised last: from `next_ack`, the next byte it waits
+-- for, up to `window_end`. The bytes taken are `len` bytes of the payload from `start`, and they go `off` bytes into
+-- the window, at their own sequence number. The numbers are those of the wire: below 2^32, and a payload shorter than
+-- 2^31 bytes; and the window advertised last is not behind `next_ack` (it is at most 2^30 bytes, by RFC 7323).
+pub admit_open-window : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen start len off : ℕ)
+  → r.seq_number < 4294967296 → plen < 2147483648 → seq_gap (window_end s) (next_ack s) < 2147483648
+  → (admit_open s now src dst r plen).1 ≡ Take start len off
+  → (off + len ≤ seq_gap (window_end s) (next_ack s)) × (start + len ≤ plen)
+    × ((len ≡ 0) ⊎ (seq_add r.seq_number start ≡ seq_add (next_ack s) off))
+admit_open-window s now src dst r plen start len off sn pl w taken =
+  elim (bool-cases (in_window (next_ack s) (window_end s) r.seq_number (seq_add r.seq_number plen))) [
+    inl inside ↦
+      let c = window-arith (next_ack s) (window_end s) r.seq_number plen (next_ack-small s) (window_end-small s) sn pl w
+                inside in
+      let e : (start ≡ w_start (next_ack s) r.seq_number plen) × (len ≡ w_len (next_ack s) (window_end s) r.seq_number plen)
+              × (off ≡ w_off (next_ack s) r.seq_number) = grind (inside, taken) in
+      grind only (c, e)
+  | inr inside ↦ absurd (grind (inside, taken)) ]
+
+
+pub admit_in-window : (st : State) (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen start len off : ℕ)
+  → r.seq_number < 4294967296 → plen < 2147483648 → seq_gap (window_end s) (next_ack s) < 2147483648
+  → (admit_in st s now src dst r plen).1 ≡ Take start len off
+  → (off + len ≤ seq_gap (window_end s) (next_ack s)) × (start + len ≤ plen)
+    × ((len ≡ 0) ⊎ (seq_add r.seq_number start ≡ seq_add (next_ack s) off))
+admit_in-window Closed s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window Listen s now src dst r plen start len off sn pl w taken = grind (taken)
+admit_in-window SynSent s now src dst r plen start len off sn pl w taken = grind (taken)
+admit_in-window SynReceived s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window Established s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window FinWait1 s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window FinWait2 s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window CloseWait s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window Closing s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window LastAck s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+admit_in-window TimeWait s now src dst r plen start len off sn pl w taken =
+  admit_open-window s now src dst r plen start len off sn pl w taken
+
+pub admit-window : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (plen start len off : ℕ)
+  → r.seq_number < 4294967296 → plen < 2147483648 → seq_gap (window_end s) (next_ack s) < 2147483648
+  → (admit s now src dst r plen).1 ≡ Take start len off
+  → (off + len ≤ seq_gap (window_end s) (next_ack s)) × (start + len ≤ plen)
+    × ((len ≡ 0) ⊎ (seq_add r.seq_number start ≡ seq_add (next_ack s) off))
+admit-window s now src dst r plen start len off sn pl w taken =
+  admit_in-window s.state s now src dst r plen start len off sn pl w taken
+
+
+-- ---- Where a segment's bytes land
+
+-- The bytes that `take_data` takes from the payload go `off` places past the readable bytes, each to the place of its
+-- own sequence number, and the readable bytes are then the first of these places; or the assembler had no room for
+-- another range, and the segment changes nothing in the buffer.
+pub take_data-lands : (s : Sock) (now : ℕ) (src dst : IpAddress) (r : TcpRepr) (p : List ℕ) (start len off : ℕ)
+  → fits s.rx
+  → ((take_data s now src dst r p start len off).0.rx ≡ s.rx)
+    ⊎ (((t : ℕ) → t < (write_unallocated s.rx off (drop start (take (start + len) p))).1
+         → get_or (slots (take_data s now src dst r p start len off).0.rx) (s.rx.length + off + t) 0
+           ≡ get_or p (start + t) 0)
+       × (contents (take_data s now src dst r p start len off).0.rx
+          ≡ take (take_data s now src dst r p start len off).0.rx.length
+              (slots (take_data s now src dst r p start len off).0.rx)))
+take_data-lands s now src dst r p start len off f =
+  let part = drop start (take (start + len) p) in
+  let w = write_unallocated-contents s.rx off part f in
+  let rw = (write_unallocated s.rx off part).0 in
+  elim (bool-cases (eqb len 0)) [
+    inl z ↦ inl (grind (z))
+  | inr z ↦
+      elim (add_then_remove_front s.assembler off len).1 as
+        (λ o. (add_then_remove_front s.assembler off len).1 ≡ o →
+          ((take_data s now src dst r p start len off).0.rx ≡ s.rx)
+          ⊎ (((t : ℕ) → t < (write_unallocated s.rx off part).1
+               → get_or (slots (take_data s now src dst r p start len off).0.rx) (s.rx.length + off + t) 0
+                 ≡ get_or p (start + t) 0)
+             × (contents (take_data s now src dst r p start len off).0.rx
+                ≡ take (take_data s now src dst r p start len off).0.rx.length
+                    (slots (take_data s now src dst r p start len off).0.rx)))) [
+        None ↦ λ e. inl (grind (z, e))
+      | Some c ↦ λ e.
+          let rx' = enqueued rw c in
+          let at : (take_data s now src dst r p start len off).0.rx ≡ rx' = grind (z, e) in
+          let fr : fits rx' = (enqueued-grows rw c w.1).1 in
+          let sl : slots rx' ≡ slots rw =
+            elim (bool-cases (eqb c 0)) [
+              inl q ↦ grind (q)
+            | inr q ↦ grind (q, (enqueue_unallocated-slots rw c w.1).0) ] in
+          inr ((λ t lt.
+                  grind (at, sl, write_unallocated-slots s.rx off part t f lt, w.2, elements, lengths,
+                         write_unallocated-same s.rx off part)),
+               grind (at, contents-slots rx' fr))
+      ] refl ]

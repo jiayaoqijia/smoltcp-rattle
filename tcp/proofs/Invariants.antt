@@ -1,0 +1,15 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.tcp.crate.given use bits-given
+from Rattle.tcp.specs use bits as nbits
+from RattleGenerated.Prelude use ℕ, ◌≡◌, ◌+◌
+
+abbrev pub bits {𝓁} : bits-given {𝓁, _}
+bits = record {
+  loop-fuel = λ now. (now.b + nbits now.m now.fuel ≡ nbits now.n 64) × (now.b + now.fuel ≡ 64);
+  loop-fuel-measure = λ now. now.fuel;
+}

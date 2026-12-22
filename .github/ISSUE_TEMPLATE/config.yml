@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/jiayaoqijia/smoltcp-rattle/security/advisories/new
+    about: Please report security problems here, in private, and not in an issue.
+  - name: Report a bug in the Rust crate
+    url: https://github.com/smoltcp-rs/smoltcp/issues
+    about: This project has no part in the Rust crate, and can't fix its bugs.

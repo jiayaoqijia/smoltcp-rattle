@@ -1,0 +1,555 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the ring buffer holds, byte by byte: `contents r` has `r.length` bytes, and its byte `i` is the byte of the
+-- storage at `index r i`. Each operation's effect on `contents` follows from that.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ, take, drop,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr, refl, ⊤
+from native.List use get_or, set, lengths, elements, get_or-append, get_or-append_right, get_or-set_same,
+    get_or-set-ne, get_or-take, get_or-drop, get_or-eq_default, drop-drop
+from native.Nat use mod-eq_of_lt, mod-eq-sub-mod, mod-add-mod, mod-lt
+from Rattle.storage.specs use copy, read, Ring, capacity, index, contents, allocated, used_size, dequeue_slice,
+    dequeue_ring, dequeue_into, dequeue_size, enqueue_slice, enqueue_part, enqueue_size, restarted, window,
+    contiguous_window, write_unallocated, write_part, free_size, enqueue_unallocated, empty, dequeue_allocated
+from std.Path use ap, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+
+pub read-length : (m : List ℕ) (a n : ℕ) → length (read m a n) ≡ n
+read-length m a zero = refl
+read-length m a (suc n) = grind (lengths, read-length m a n)
+
+pub read-get : (m : List ℕ) (a n i : ℕ) → i < n → get_or (read m a n) i 0 ≡ get_or m (a + i) 0
+read-get m a zero i lt = absurd (omega only lt)
+read-get m a (suc n) i lt =
+  let cases : (i < n) ⊎ (i ≡ n) = omega only lt in
+  elim cases [
+    inl less ↦ grind (elements, lengths, read-length m a n, read-get m a n i less)
+  | inr same ↦ grind (elements, lengths, read-length m a n, same) ]
+
+pub copy-length : (m : List ℕ) (a : ℕ) (d : List ℕ) (s n : ℕ) → length (copy m a d s n) ≡ length m
+copy-length m a d s zero = refl
+copy-length m a d s (suc n) = grind (lengths, copy-length m a d s n)
+
+pub copy-get : (m : List ℕ) (a : ℕ) (d : List ℕ) (s n j : ℕ) → j < length m
+  → get_or (copy m a d s n) j 0 ≡ cond (leb a j && ltb j (a + n)) (get_or d (s + (j - a)) 0) (get_or m j 0)
+copy-get m a d s zero j lt = grind
+copy-get m a d s (suc n) j lt =
+  let cases : (j ≡ a + n) ⊎ ((j < a + n) ⊎ (a + n < j)) = omega in
+  elim cases [
+    inl at ↦ grind (elements, lengths, copy-length m a d s n, at)
+  | inr other ↦ grind (elements, lengths, copy-length m a d s n, copy-get m a d s n j lt, other) ]
+
+pub list-ext : (xs ys : List ℕ) → length xs ≡ length ys
+  → ((i : ℕ) → i < length xs → get_or xs i 0 ≡ get_or ys i 0) → xs ≡ ys
+list-ext [] [] _ _ = refl
+list-ext [] (y ∷ ys) h _ = absurd (omega only h)
+list-ext (x ∷ xs) [] h _ = absurd (omega only h)
+list-ext (x ∷ xs) (y ∷ ys) h f =
+  let head : x ≡ y = f 0 (omega) in
+  let tail : xs ≡ ys = list-ext xs ys (omega only h) (λ i lt. f (suc i) (omega only lt)) in
+  grind (head, tail)
+
+pub wrap : (k c : ℕ) → 0 < c → k < 2 * c → k % c ≡ cond (ltb k c) k (k - c)
+wrap k c pos lt =
+  let cases : (k < c) ⊎ (c ≤ k) = omega in
+  elim cases [
+    inl small ↦ grind (small, mod-eq_of_lt small)
+  | inr big ↦ grind (big, mod-eq-sub-mod big, mod-eq_of_lt {n = k - c} {m = c} (omega only (lt, big))) ]
+
+pub double-get : (m : List ℕ) (k : ℕ) → k < 2 * length m
+  → get_or (m ++ m) k 0 ≡ get_or m (cond (ltb k (length m)) k (k - length m)) 0
+double-get m k lt =
+  let cases : (k < length m) ⊎ (length m ≤ k) = omega in
+  elim cases [
+    inl small ↦ grind (small, get_or-append m m 0 k small)
+  | inr big ↦ grind (big, get_or-append_right m m 0 k big) ]
+
+-- The ring's own invariant.
+abbrev pub fits : Ring → Type 0
+fits r = (r.read_at ≤ length r.storage) × (r.length ≤ length r.storage)
+
+pub contents-length : (r : Ring) → length (contents r) ≡ r.length
+contents-length r = read-length (r.storage ++ r.storage) r.read_at r.length
+
+pub contents-get : (r : Ring) → fits r → (i : ℕ) → i < r.length
+  → get_or (contents r) i 0 ≡ get_or r.storage (index r i) 0
+contents-get r f i lt =
+  grind (read-get (r.storage ++ r.storage) r.read_at r.length i lt,
+         double-get r.storage (r.read_at + i) (omega only (f.0, f.1, lt)),
+         wrap (r.read_at + i) (length r.storage) (omega only (f.1, lt)) (omega only (f.0, f.1, lt)))
+
+-- A list is what the ring holds if it has its length and its bytes.
+pub contents-is : (r : Ring) → fits r → (l : List ℕ) → length l ≡ r.length
+  → ((i : ℕ) → i < r.length → get_or l i 0 ≡ get_or r.storage (index r i) 0) → contents r ≡ l
+contents-is r f l h g =
+  list-ext (contents r) l (contents-length r ∙ sym h)
+    (λ i lt. contents-get r f i (omega only (lt, contents-length r)) ∙ sym (g i (omega only (lt, contents-length r))))
+
+-- ---- Positions
+
+-- Within the storage, the position after `index r off` is the index of the next byte.
+pub index-step : (r : Ring) (off t : ℕ) → 0 < length r.storage → index r off + t < length r.storage
+  → index r off + t ≡ index r (off + t)
+index-step r off t pos lt =
+  let m : (r.read_at + off) % length r.storage + t < length r.storage = grind (pos, lt) in
+  grind (pos, mod-eq_of_lt m, mod-add-mod (r.read_at + off) (length r.storage) t)
+
+pub used-small : (r : Ring) (off n : ℕ) → used_size r off n ≤ r.length - off
+used-small r off n = grind
+
+pub contents-free : (r : Ring) (off n : ℕ) → fits r
+  → take (used_size r off n) (drop off (contents r)) ≡ allocated r off n
+contents-free r off n f =
+  list-ext (take (used_size r off n) (drop off (contents r))) (allocated r off n)
+    (grind (lengths, contents-length r, read-length r.storage (index r off) (used_size r off n), used-small r off n))
+    (λ t lt.
+      let u : t < used_size r off n = grind (lengths, contents-length r, used-small r off n, lt) in
+      let pos : 0 < length r.storage = grind (u, f.1) in
+      let room : index r off + t < length r.storage = grind (u, pos) in
+      grind (elements, lengths, contents-length r, u,
+             contents-get r f (off + t) (grind (u)),
+             read-get r.storage (index r off) (used_size r off n) t u,
+             index-step r off t pos room))
+
+-- `get_allocated`: the bytes from `off`, as many as are there without wrapping, are those of `contents`.
+pub allocated-contents : (r : Ring) (off n : ℕ) → fits r
+  → allocated r off n ≡ take (used_size r off n) (drop off (contents r))
+allocated-contents r off n f =
+  sym (contents-free r off n f)
+
+
+-- ---- Taking bytes out: `dequeue_slice`
+
+pub index-shift : (r : Ring) (k i : ℕ) → 0 < length r.storage
+  → index (record { storage = r.storage; read_at = (r.read_at + k) % length r.storage; length = r.length - k }) i
+    ≡ index r (k + i)
+index-shift r k i pos =
+  grind (pos, mod-add-mod (r.read_at + k) (length r.storage) i)
+
+pub dequeue_ring-fits : (r : Ring) (d : List ℕ) (s : ℕ) → fits r → fits (dequeue_ring r d s)
+dequeue_ring-fits r d s f =
+  let cases : (length r.storage ≡ 0) ⊎ (0 < length r.storage) = omega in
+  elim cases [
+    inl z ↦ grind (z, f.0, f.1)
+  | inr pos ↦ grind (pos, f.0, f.1, mod-lt (r.read_at + dequeue_size r d s) pos) ]
+
+pub dequeue_size-small : (r : Ring) (d : List ℕ) (s : ℕ)
+  → (dequeue_size r d s ≤ r.length) × (dequeue_size r d s ≤ length r.storage - r.read_at) × (dequeue_size r d s ≤ length d - s)
+dequeue_size-small r d s = grind
+
+pub dequeue_ring-contents : (r : Ring) (d : List ℕ) (s : ℕ) → fits r
+  → contents (dequeue_ring r d s) ≡ drop (dequeue_size r d s) (contents r)
+dequeue_ring-contents r d s f =
+  let k = dequeue_size r d s in
+  let small = dequeue_size-small r d s in
+  contents-is (dequeue_ring r d s) (dequeue_ring-fits r d s f) (drop k (contents r))
+    (grind (lengths, contents-length r, small.0))
+    (λ i lt.
+      let pos : 0 < length r.storage = grind (lt, f.1, small.0) in
+      grind (elements, lengths, pos, contents-length r, small.0,
+             contents-get r f (k + i) (grind (lt, small.0)),
+             index-shift r k i pos))
+
+pub dequeue_into-in : (r : Ring) (d : List ℕ) (s t : ℕ) → fits r → t < dequeue_size r d s
+  → get_or (dequeue_into r d s) (s + t) 0 ≡ get_or (contents r) t 0
+dequeue_into-in r d s t f lt =
+  let small = dequeue_size-small r d s in
+  let room : r.read_at + t < length r.storage = grind (lt, small.1, f.0) in
+  grind (lt, small.0, small.1, small.2, room,
+         copy-get d s r.storage r.read_at (dequeue_size r d s) (s + t) (grind (lt, small.2)),
+         contents-get r f t (grind (lt, small.0)),
+         mod-eq_of_lt room)
+
+pub dequeue_into-out : (r : Ring) (d : List ℕ) (s j : ℕ) → j < length d
+  → (j < s) ⊎ (s + dequeue_size r d s ≤ j) → get_or (dequeue_into r d s) j 0 ≡ get_or d j 0
+dequeue_into-out r d s j lt out =
+  grind (out, copy-get d s r.storage r.read_at (dequeue_size r d s) j lt)
+
+pub dequeue_into-length : (r : Ring) (d : List ℕ) (s : ℕ) → length (dequeue_into r d s) ≡ length d
+dequeue_into-length r d s = copy-length d s r.storage r.read_at (dequeue_size r d s)
+
+-- `dequeue_slice r d` takes `n` bytes: they are the first `n` of `contents r`, written over the front of `d`; the rest of
+-- `d` stays, and the ring then holds the bytes after them.
+pub dequeue_slice-size : (r : Ring) (d : List ℕ) → fits r
+  → ((dequeue_slice r d).2 ≤ r.length) × ((dequeue_slice r d).2 ≤ length d)
+dequeue_slice-size r d f =
+  let a = dequeue_size-small r d 0 in
+  let b = dequeue_size-small (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0) in
+  grind (a.0, a.2, b.0, b.2, dequeue_into-length r d 0)
+
+pub dequeue_slice-contents : (r : Ring) (d : List ℕ) → fits r
+  → contents (dequeue_slice r d).0 ≡ drop (dequeue_slice r d).2 (contents r)
+dequeue_slice-contents r d f =
+  grind (dequeue_ring-contents r d 0 f,
+         dequeue_ring-contents (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0) (dequeue_ring-fits r d 0 f),
+         drop-drop (dequeue_size (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0)) (dequeue_size r d 0)
+           (contents r))
+
+pub dequeue_slice-fits : (r : Ring) (d : List ℕ) → fits r → fits (dequeue_slice r d).0
+dequeue_slice-fits r d f =
+  dequeue_ring-fits (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0) (dequeue_ring-fits r d 0 f)
+
+pub dequeue_slice-in : (r : Ring) (d : List ℕ) → fits r → (t : ℕ) → t < (dequeue_slice r d).2
+  → get_or (dequeue_slice r d).1 t 0 ≡ get_or (contents r) t 0
+dequeue_slice-in r d f t lt =
+  let r1 = dequeue_ring r d 0 in
+  let d1 = dequeue_into r d 0 in
+  let k1 = dequeue_size r d 0 in
+  let a = dequeue_size-small r d 0 in
+  let cases : (t < k1) ⊎ (k1 ≤ t) = omega in
+  elim cases [
+    inl first ↦
+      grind (first, a.2, dequeue_into-length r d 0,
+             dequeue_into-out r1 d1 k1 t (grind (first, a.2, dequeue_into-length r d 0)) (inl first),
+             dequeue_into-in r d 0 t f first)
+  | inr second ↦
+      grind (second, lt, elements, contents-length r, a.0,
+             dequeue_into-in r1 d1 k1 (t - k1) (dequeue_ring-fits r d 0 f) (grind (second, lt)),
+             dequeue_ring-contents r d 0 f) ]
+
+pub dequeue_slice-out : (r : Ring) (d : List ℕ) → (j : ℕ) → (dequeue_slice r d).2 ≤ j
+  → get_or (dequeue_slice r d).1 j 0 ≡ get_or d j 0
+dequeue_slice-out r d j ge =
+  let r1 = dequeue_ring r d 0 in
+  let d1 = dequeue_into r d 0 in
+  let k1 = dequeue_size r d 0 in
+  let cases : (j < length d) ⊎ (length d ≤ j) = omega in
+  elim cases [
+    inl inside ↦
+      grind (ge, dequeue_into-length r d 0,
+             dequeue_into-out r1 d1 k1 j (grind (inside, dequeue_into-length r d 0)) (inr (grind (ge))),
+             dequeue_into-out r d 0 j inside (inr (grind (ge))))
+  | inr past ↦
+      grind (past, elements, lengths, dequeue_into-length r d 0, copy-length d1 k1 r1.storage r1.read_at
+               (dequeue_size r1 d1 k1)) ]
+
+pub dequeue_slice-length : (r : Ring) (d : List ℕ) → length (dequeue_slice r d).1 ≡ length d
+dequeue_slice-length r d =
+  grind (dequeue_into-length r d 0,
+         dequeue_into-length (dequeue_ring r d 0) (dequeue_into r d 0) (dequeue_size r d 0))
+
+-- In lists: what `d` holds afterwards is the first `n` bytes of the ring, then the rest of `d`.
+pub dequeue_slice-bytes : (r : Ring) (d : List ℕ) → fits r
+  → (dequeue_slice r d).1 ≡ take (dequeue_slice r d).2 (contents r) ++ drop (dequeue_slice r d).2 d
+dequeue_slice-bytes r d f =
+  let n = (dequeue_slice r d).2 in
+  let size = dequeue_slice-size r d f in
+  list-ext (dequeue_slice r d).1 (take n (contents r) ++ drop n d)
+    (grind (lengths, size.0, size.1, contents-length r, dequeue_slice-length r d))
+    (λ j lt.
+      let cases : (j < n) ⊎ (n ≤ j) = omega in
+      elim cases [
+        inl taken ↦ grind (elements, lengths, taken, size.0, contents-length r, dequeue_slice-in r d f j taken)
+      | inr kept ↦ grind (elements, lengths, kept, size.0, contents-length r, dequeue_slice-out r d j kept) ])
+
+-- ---- Putting bytes in: `enqueue_slice`
+
+-- Two places of the ring, less than its capacity apart, are two places of the storage.
+pub index-apart : (r : Ring) (i j : ℕ) → r.read_at ≤ length r.storage → i < length r.storage → j < length r.storage
+  → (i < j) → (index r i < index r j) ⊎ (index r j < index r i)
+index-apart r i j ra li lj lt =
+  let pos : 0 < length r.storage = omega only (li) in
+  let wi = wrap (r.read_at + i) (length r.storage) pos (omega only (ra, li)) in
+  let wj = wrap (r.read_at + j) (length r.storage) pos (omega only (ra, lj)) in
+  let ci : (r.read_at + i < length r.storage) ⊎ (length r.storage ≤ r.read_at + i) = omega in
+  let cj : (r.read_at + j < length r.storage) ⊎ (length r.storage ≤ r.read_at + j) = omega in
+  elim ci [
+    inl a ↦ elim cj [ inl b ↦ grind (pos, wi, wj, a, b, lt) | inr b ↦ grind (pos, wi, wj, a, b, lt, li, lj, ra) ]
+  | inr a ↦ elim cj [ inl b ↦ grind (pos, wi, wj, a, b, lt) | inr b ↦ grind (pos, wi, wj, a, b, lt) ] ]
+
+pub restarted-fits : (r : Ring) → fits r → fits (restarted r)
+restarted-fits r f = grind (f.0, f.1)
+
+pub restarted-contents : (r : Ring) → contents (restarted r) ≡ contents r
+restarted-contents r = grind
+
+pub restarted-storage : (r : Ring) → ((restarted r).storage ≡ r.storage) × ((restarted r).length ≡ r.length)
+restarted-storage r = grind
+
+pub enqueue_size-small : (r : Ring) (d : List ℕ) (s : ℕ)
+  → (enqueue_size r d s ≤ window (restarted r))
+    × (enqueue_size r d s ≤ length r.storage - index (restarted r) r.length)
+    × (enqueue_size r d s ≤ length d - s)
+enqueue_size-small r d s = grind
+
+pub enqueue_part-fits : (r : Ring) (d : List ℕ) (s : ℕ) → fits r → fits (enqueue_part r d s)
+enqueue_part-fits r d s f =
+  grind (restarted-fits r f, enqueue_size-small r d s,
+         copy-length (restarted r).storage (index (restarted r) (restarted r).length) d s (enqueue_size r d s))
+
+-- The bytes already there stay, and `k` bytes of `d` from `s` come after them.
+pub enqueue_part-none : (r : Ring) (d : List ℕ) (s : ℕ) → enqueue_size r d s ≡ 0
+  → contents (enqueue_part r d s) ≡ contents r ++ take (enqueue_size r d s) (drop s d)
+enqueue_part-none r d s z = grind (z, append-nil (contents r), restarted-contents r)
+
+pub enqueue_part-index : (r : Ring) (d : List ℕ) (s i : ℕ)
+  → index (enqueue_part r d s) i ≡ index (restarted r) i
+enqueue_part-index r d s i =
+  grind (copy-length (restarted r).storage (index (restarted r) (restarted r).length) d s (enqueue_size r d s))
+
+pub enqueue_part-some : (r : Ring) (d : List ℕ) (s : ℕ) → fits r → 0 < enqueue_size r d s
+  → contents (enqueue_part r d s) ≡ contents r ++ take (enqueue_size r d s) (drop s d)
+enqueue_part-some r d s f some =
+  let q = restarted r in
+  let k = enqueue_size r d s in
+  let fq = restarted-fits r f in
+  let small = enqueue_size-small r d s in
+  let p = index q q.length in
+  let st = restarted-storage r in
+  let pos : 0 < length r.storage = grind (some, small.0, st) in
+  let notfull : r.length < length r.storage = grind (some, small.0, st) in
+  let pin : p < length r.storage = grind (pos, mod-lt (q.read_at + q.length) pos, st) in
+  contents-is (enqueue_part r d s) (enqueue_part-fits r d s f) (contents r ++ take k (drop s d))
+    (grind (lengths, contents-length r, small.2, st))
+    (λ i lt.
+      let cases : (i < r.length) ⊎ (r.length ≤ i) = omega in
+      elim cases [
+        inl old ↦
+          let qi : index q i < length r.storage = grind (pos, mod-lt (q.read_at + i) pos, st) in
+          let sep : (index q i < p) ⊎ (p + k ≤ index q i) =
+            elim (index-apart q i q.length fq.0 (grind (old, notfull, st)) (grind (notfull, st)) (grind (old, st))) [
+              inl below ↦ inl below
+            | inr above ↦
+                inr (grind (above, small.0, small.1, st, fq.0, fq.1, old, pos, notfull,
+                            wrap (q.read_at + q.length) (length q.storage) (grind (pos, st)) (grind (fq.0, fq.1)),
+                            wrap (q.read_at + i) (length q.storage) (grind (pos, st)) (grind (fq.0, fq.1, old, st)))) ] in
+          let w : get_or (enqueue_part r d s).storage (index q i) 0 ≡ get_or q.storage (index q i) 0 =
+            grind (sep, copy-get q.storage p d s k (index q i) (grind (qi, st))) in
+          grind (elements, lengths, old, contents-length r, st, w, enqueue_part-index r d s i,
+                 contents-get r f i old, contents-get q fq i (grind (old, st)), restarted-contents r)
+      | inr new ↦
+          let t = i - r.length in
+          let tk : t < k = grind (new, lt, lengths, contents-length r, small.2) in
+          let room : p + t < length r.storage = grind (tk, small.1, st) in
+          let at : index q (q.length + t) ≡ p + t = sym (index-step q q.length t (grind (pos, st)) (grind (room, st))) in
+          let w : get_or (enqueue_part r d s).storage (p + t) 0 ≡ get_or d (s + t) 0 =
+            grind (tk, copy-get q.storage p d s k (p + t) (grind (room, st))) in
+          grind (elements, lengths, new, contents-length r, st, small.2, tk, at, w, enqueue_part-index r d s i) ])
+
+pub enqueue_part-contents : (r : Ring) (d : List ℕ) (s : ℕ) → fits r
+  → contents (enqueue_part r d s) ≡ contents r ++ take (enqueue_size r d s) (drop s d)
+enqueue_part-contents r d s f =
+  let cases : (enqueue_size r d s ≡ 0) ⊎ (0 < enqueue_size r d s) = omega in
+  elim cases [ inl z ↦ enqueue_part-none r d s z | inr some ↦ enqueue_part-some r d s f some ]
+
+pub take-split : (a b : ℕ) (d : List ℕ) → a ≤ length d → take a d ++ take b (drop a d) ≡ take (a + b) d
+take-split a b d h =
+  list-ext (take a d ++ take b (drop a d)) (take (a + b) d) (grind (lengths, h))
+    (λ i lt.
+      let cases : (i < a) ⊎ (a ≤ i) = omega in
+      elim cases [ inl x ↦ grind (elements, lengths, h, x, lt) | inr x ↦ grind (elements, lengths, h, x, lt) ])
+
+-- `enqueue_slice r d` queues `n` bytes: the first `n` of `d`, after those that were there. `n` fits the window.
+pub enqueue_slice-contents : (r : Ring) (d : List ℕ) → fits r
+  → contents (enqueue_slice r d).0 ≡ contents r ++ take (enqueue_slice r d).1 d
+enqueue_slice-contents r d f =
+  let r1 = enqueue_part r d 0 in
+  let k1 = enqueue_size r d 0 in
+  let a = enqueue_size-small r d 0 in
+  grind (enqueue_part-contents r d 0 f, enqueue_part-contents r1 d k1 (enqueue_part-fits r d 0 f),
+         append_assoc (contents r) (take k1 d) (take (enqueue_size r1 d k1) (drop k1 d)),
+         take-split k1 (enqueue_size r1 d k1) d (grind (a.2)))
+
+pub enqueue_slice-fits : (r : Ring) (d : List ℕ) → fits r → fits (enqueue_slice r d).0
+enqueue_slice-fits r d f = enqueue_part-fits (enqueue_part r d 0) d (enqueue_size r d 0) (enqueue_part-fits r d 0 f)
+
+pub enqueue_slice-size : (r : Ring) (d : List ℕ) → fits r
+  → ((enqueue_slice r d).1 ≤ window r) × ((enqueue_slice r d).1 ≤ length d)
+enqueue_slice-size r d f =
+  let a = enqueue_size-small r d 0 in
+  let b = enqueue_size-small (enqueue_part r d 0) d (enqueue_size r d 0) in
+  grind (a.0, a.2, b.0, b.2, restarted-storage r, restarted-storage (enqueue_part r d 0),
+         copy-length (restarted r).storage (index (restarted r) (restarted r).length) d 0 (enqueue_size r d 0))
+
+-- ---- Bytes after the end: `write_unallocated` and `enqueue_unallocated`
+
+pub copy-zero : (m : List ℕ) (a : ℕ) (d : List ℕ) (s : ℕ) → copy m a d s 0 ≡ m
+copy-zero m a d s = refl
+
+pub write_part-same : (r : Ring) (off : ℕ) (d : List ℕ) (s : ℕ)
+  → ((write_part r off d s).read_at ≡ r.read_at) × ((write_part r off d s).length ≡ r.length)
+    × (length (write_part r off d s).storage ≡ length r.storage)
+write_part-same r off d s =
+  grind (copy-length r.storage (index r (r.length + off)) d s (free_size r off (length d - s)))
+
+pub write_part-fits : (r : Ring) (off : ℕ) (d : List ℕ) (s : ℕ) → fits r → fits (write_part r off d s)
+write_part-fits r off d s f = grind (f.0, f.1, write_part-same r off d s)
+
+pub free_size-small : (r : Ring) (off n : ℕ)
+  → (free_size r off n ≡ 0) ⊎ ((off < window r) × (free_size r off n ≤ window r - off)
+                               × (free_size r off n ≤ length r.storage - index r (r.length + off)))
+free_size-small r off n = grind
+
+-- Writing past the end leaves the bytes that are there.
+pub write_part-contents : (r : Ring) (off : ℕ) (d : List ℕ) (s : ℕ) → fits r
+  → contents (write_part r off d s) ≡ contents r
+write_part-contents r off d s f =
+  let n = free_size r off (length d - s) in
+  let same = write_part-same r off d s in
+  let p = index r (r.length + off) in
+  contents-is (write_part r off d s) (write_part-fits r off d s f) (contents r) (grind (contents-length r, same))
+    (λ i lt.
+      let old : i < r.length = grind (lt, same) in
+      let at : get_or (contents r) i 0 ≡ get_or r.storage (index r i) 0 = contents-get r f i old in
+      let ix : index (write_part r off d s) i ≡ index r i = grind (same) in
+      elim (free_size-small r off (length d - s)) [
+        inl z ↦ grind (z, at, ix, copy-zero r.storage p d s)
+      | inr room ↦
+          let pos : 0 < length r.storage = grind (room.0, f.1) in
+          let qi : index r i < length r.storage = grind (pos, mod-lt (r.read_at + i) pos) in
+          let sep : (index r i < p) ⊎ (p + n ≤ index r i) =
+            elim (index-apart r i (r.length + off) f.0 (grind (old, f.1)) (grind (room.0, f.1)) (grind (old))) [
+              inl below ↦ inl below
+            | inr above ↦
+                inr (grind (above, room.0, room.1, room.2, f.0, f.1, old, pos,
+                            wrap (r.read_at + (r.length + off)) (length r.storage) pos (grind (room.0, f.0, f.1)),
+                            wrap (r.read_at + i) (length r.storage) pos (grind (f.0, f.1, old)))) ] in
+          let w : get_or (write_part r off d s).storage (index r i) 0 ≡ get_or r.storage (index r i) 0 =
+            grind (sep, room.0, copy-get r.storage p d s n (index r i) qi) in
+          grind (at, ix, w) ])
+
+pub write_unallocated-contents : (r : Ring) (off : ℕ) (d : List ℕ) → fits r
+  → (contents (write_unallocated r off d).0 ≡ contents r) × fits (write_unallocated r off d).0
+    × ((write_unallocated r off d).0.length ≡ r.length) × ((write_unallocated r off d).0.read_at ≡ r.read_at)
+    × (length (write_unallocated r off d).0.storage ≡ length r.storage)
+write_unallocated-contents r off d f =
+  let r1 = write_part r off d 0 in
+  let off1 = off + free_size r off (length d) in
+  let k1 = free_size r off (length d) in
+  grind (write_part-contents r off d 0 f, write_part-contents r1 off1 d k1 (write_part-fits r off d 0 f),
+         write_part-fits r1 off1 d k1 (write_part-fits r off d 0 f), write_part-same r off d 0, write_part-same r1 off1 d k1)
+
+-- Making `count` more bytes readable keeps the bytes that were readable in front.
+pub enqueue_unallocated-contents : (r : Ring) (count : ℕ) → fits r
+  → (take (length (contents r)) (contents (enqueue_unallocated r count)) ≡ contents r)
+    × fits (enqueue_unallocated r count)
+    × ((enqueue_unallocated r count).length ≡ r.length + min count (window r))
+enqueue_unallocated-contents r count f =
+  let q = enqueue_unallocated r count in
+  let fq : fits q = grind (f.0, f.1) in
+  let prefix : take (length (contents r)) (contents q) ≡ contents r =
+    list-ext (take (length (contents r)) (contents q)) (contents r)
+      (grind (lengths, contents-length r, contents-length q))
+      (λ i lt.
+        let old : i < r.length = grind (lt, lengths, contents-length r, contents-length q) in
+        grind (elements, lengths, old, contents-length r, contents-length q, contents-get r f i old,
+               contents-get q fq i (grind (old)))) in
+  (prefix, fq, grind)
+
+
+-- ---- The whole storage, from the first byte to read: `slots`
+
+-- The ring's storage, turned so that it starts at the first byte to read: what `contents` would be if it were full.
+abbrev pub slots : Ring → List ℕ
+slots r = read (r.storage ++ r.storage) r.read_at (length r.storage)
+
+pub slots-get : (r : Ring) → fits r → (i : ℕ) → i < length r.storage
+  → get_or (slots r) i 0 ≡ get_or r.storage (index r i) 0
+slots-get r f i lt =
+  grind (read-get (r.storage ++ r.storage) r.read_at (length r.storage) i lt,
+         double-get r.storage (r.read_at + i) (omega only (f.0, lt)),
+         wrap (r.read_at + i) (length r.storage) (omega only (lt)) (omega only (f.0, lt)))
+
+-- The readable bytes are the first `length` of the slots.
+pub contents-slots : (r : Ring) → fits r → contents r ≡ take r.length (slots r)
+contents-slots r f =
+  list-ext (contents r) (take r.length (slots r))
+    (grind (lengths, contents-length r, read-length (r.storage ++ r.storage) r.read_at (length r.storage), f.1))
+    (λ i lt.
+      let old : i < r.length = grind (lt, contents-length r) in
+      grind (elements, lengths, old, f.1, contents-get r f i old, slots-get r f i (grind (old, f.1)),
+             read-length (r.storage ++ r.storage) r.read_at (length r.storage)))
+
+pub write_part-new : (r : Ring) (off : ℕ) (d : List ℕ) (s t : ℕ) → fits r → t < free_size r off (length d - s)
+  → get_or (slots (write_part r off d s)) (r.length + off + t) 0 ≡ get_or d (s + t) 0
+write_part-new r off d s t f lt =
+  let same = write_part-same r off d s in
+  let n = free_size r off (length d - s) in
+  let p = index r (r.length + off) in
+  elim (free_size-small r off (length d - s)) [
+    inl z ↦ absurd (grind (z, lt))
+  | inr room ↦
+      let pos : 0 < length r.storage = grind (room.0, f.1) in
+      let fit : p + t < length r.storage = grind (lt, room.2) in
+      let at : index r (r.length + off + t) ≡ p + t = sym (index-step r (r.length + off) t pos fit) in
+      grind (same, room.0, lt, at, fit, write_part-fits r off d s f,
+             slots-get (write_part r off d s) (write_part-fits r off d s f) (r.length + off + t) (grind (room.0, lt, room.1, f.1, same)),
+             copy-get r.storage p d s n (p + t) fit) ]
+
+pub write_part-old : (r : Ring) (off : ℕ) (d : List ℕ) (s j : ℕ) → fits r → j < length r.storage
+  → (j < r.length + off) ⊎ (r.length + off + free_size r off (length d - s) ≤ j)
+  → get_or (slots (write_part r off d s)) j 0 ≡ get_or (slots r) j 0
+write_part-old r off d s j f lt out =
+  let same = write_part-same r off d s in
+  let n = free_size r off (length d - s) in
+  let p = index r (r.length + off) in
+  let pos : 0 < length r.storage = grind (lt) in
+  let qj : index r j < length r.storage = grind (pos, mod-lt (r.read_at + j) pos) in
+  let ix : index (write_part r off d s) j ≡ index r j = grind (same) in
+  let base : get_or (slots (write_part r off d s)) j 0 ≡ get_or (write_part r off d s).storage (index r j) 0 =
+    grind (ix, slots-get (write_part r off d s) (write_part-fits r off d s f) j (grind (lt, same))) in
+  let zc : (n ≡ 0) ⊎ (0 < n) = omega in
+  elim zc [
+    inl z ↦ grind (z, base, slots-get r f j lt, copy-zero r.storage p d s)
+  | inr some ↦
+      let room : (off < window r) × (free_size r off (length d - s) ≤ window r - off)
+                 × (free_size r off (length d - s) ≤ length r.storage - index r (r.length + off)) =
+        elim (free_size-small r off (length d - s)) [ inl z ↦ absurd (grind (z, some)) | inr x ↦ x ] in
+      let sep : (index r j < p) ⊎ (p + n ≤ index r j) =
+        elim out [
+          inl below ↦
+            elim (index-apart r j (r.length + off) f.0 lt (grind (room.0, f.1)) below) [
+              inl x ↦ inl x
+            | inr x ↦
+                inr (grind (x, room.0, room.1, room.2, f.0, f.1, pos, below,
+                            wrap (r.read_at + (r.length + off)) (length r.storage) pos (grind (room.0, f.0, f.1)),
+                            wrap (r.read_at + j) (length r.storage) pos (grind (f.0, lt)))) ]
+        | inr above ↦
+            elim (index-apart r (r.length + off) j f.0 (grind (room.0, f.1)) lt (grind (above, some))) [
+              inl x ↦
+                inr (grind (x, room.0, room.1, room.2, f.0, f.1, pos, above,
+                            wrap (r.read_at + (r.length + off)) (length r.storage) pos (grind (room.0, f.0, f.1)),
+                            wrap (r.read_at + j) (length r.storage) pos (grind (f.0, lt))))
+            | inr x ↦ inl x ] ] in
+      grind (base, sep, room.0, slots-get r f j lt, copy-get r.storage p d s n (index r j) qj) ]
+
+-- `write_unallocated r off d` puts the first `n` bytes of `d` at `off` past the readable bytes, and says `n`.
+pub write_unallocated-slots : (r : Ring) (off : ℕ) (d : List ℕ) (t : ℕ) → fits r → t < (write_unallocated r off d).1
+  → get_or (slots (write_unallocated r off d).0) (r.length + off + t) 0 ≡ get_or d t 0
+write_unallocated-slots r off d t f lt =
+  let r1 = write_part r off d 0 in
+  let n1 = free_size r off (length d) in
+  let off1 = off + n1 in
+  let same1 = write_part-same r off d 0 in
+  let f1 = write_part-fits r off d 0 f in
+  let cases : (t < n1) ⊎ (n1 ≤ t) = omega in
+  elim cases [
+    inl first ↦
+      let room : (off < window r) × (n1 ≤ window r - off) × (n1 ≤ length r.storage - index r (r.length + off)) =
+        elim (free_size-small r off (length d)) [ inl z ↦ absurd (grind (z, first)) | inr x ↦ x ] in
+      let inside : r.length + off + t < length r1.storage = grind (room.0, room.1, first, f.1, same1) in
+      grind (first, same1, write_part-new r off d 0 t f (grind (first)),
+             write_part-old r1 off1 d n1 (r.length + off + t) f1 inside
+               (inl (grind (first, same1))))
+  | inr second ↦
+      let u = t - n1 in
+      grind (second, lt, same1, write_part-new r1 off1 d n1 u f1 (grind (second, lt, same1)))
+  ]
+
+pub write_unallocated-same : (r : Ring) (off : ℕ) (d : List ℕ)
+  → ((write_unallocated r off d).0.length ≡ r.length) × ((write_unallocated r off d).0.read_at ≡ r.read_at)
+write_unallocated-same r off d =
+  grind (write_part-same r off d 0, write_part-same (write_part r off d 0) (off + free_size r off (length d)) d
+           (free_size r off (length d)))
+
+-- Making `count` more bytes readable: the slots stay, and the readable bytes are the first `length + count` of them.
+pub enqueue_unallocated-slots : (r : Ring) (count : ℕ) → fits r
+  → (slots (enqueue_unallocated r count) ≡ slots r)
+    × (contents (enqueue_unallocated r count) ≡ take (r.length + min count (window r)) (slots r))
+enqueue_unallocated-slots r count f =
+  let q = enqueue_unallocated r count in
+  let fq : fits q = (enqueue_unallocated-contents r count f).1 in
+  (grind, grind (contents-slots q fq))

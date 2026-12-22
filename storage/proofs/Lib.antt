@@ -1,0 +1,54 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, get_or, lengths, elements, set
+from Rattle.storage.specs use copy, find, back, take_in, forward, forward_one, at, total, has_data, sat, contig, nil, Contig
+from RattleGenerated.Prelude use
+    Bool, List, cond, eqb, leb, length, ltb, not, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌||◌, refl
+from Prim.Native.Nat use suc, zero
+
+pub copy-length : (m : List ℕ) (a : ℕ) (d : List ℕ) (s n : ℕ) → length (copy m a d s n) ≡ length m
+copy-length m a d s zero = refl
+copy-length m a d s (suc n) = grind (lengths, copy-length m a d s n)
+
+-- One step of each loop of the assembler, for fuel that is left.
+pub find-next : (cs : List Contig) (off i f : ℕ) → 0 < f →
+  find cs off i f ≡
+    cond (eqb i 4 || not (has_data (at cs i)) || leb off (total (at cs i))) (i, off)
+      (find cs (off - total (at cs i)) (i + 1) (f - 1))
+find-next _ _ _ zero lt = absurd (omega only lt)
+find-next cs off i (suc f) _ = let b : suc f - 1 ≡ f = omega in rw b refl
+
+pub back-next : (cs : List Contig) (i k : ℕ) → 0 < k →
+  back cs i k ≡ cond (leb k i) cs (back (set cs k (at cs (k - 1))) i (k - 1))
+back-next _ _ zero lt = absurd (omega only lt)
+back-next cs i (suc k) _ = let b : suc k - 1 ≡ k = omega in rw b refl
+
+pub take_in-next : (cs : List Contig) (i j e f : ℕ) → 0 < f →
+  take_in cs i j e f ≡
+    cond (ltb j 4 && has_data (at cs j) && leb (sat (total (at cs i)) (at cs j).hole_size) e)
+      (take_in (set cs i (contig (at cs i).hole_size (sat (at cs i).data_size (total (at cs j))))) i (j + 1) e (f - 1))
+      (cs, j)
+take_in-next _ _ _ _ zero lt = absurd (omega only lt)
+take_in-next cs i j e (suc f) _ = let b : suc f - 1 ≡ f = omega in rw b refl
+
+pub forward-next : (cs : List Contig) (x shift f : ℕ) → 0 < f →
+  forward cs x shift f ≡
+    cond (leb 4 x || not (has_data (at cs x))) cs
+      (forward (set cs x (cond (ltb (x + shift) 4) (at cs (x + shift)) nil)) (x + 1) shift (f - 1))
+forward-next _ _ _ zero lt = absurd (omega only lt)
+forward-next cs x shift (suc f) _ = let b : suc f - 1 ≡ f = omega in rw b refl
+
+pub forward_one-next : (cs : List Contig) (i f : ℕ) → 0 < f →
+  forward_one cs i f ≡ cond (not (has_data (at cs i))) cs (forward_one (set cs i (at cs (i + 1))) (i + 1) (f - 1))
+forward_one-next _ _ zero lt = absurd (omega only lt)
+forward_one-next cs i (suc f) _ = let b : suc f - 1 ≡ f = omega in rw b refl
+
+pub ruleset default_tactic =
+  (auto, with_elements, get_elem?-eq-get_or, lengths, elements, copy-length, find-next, back-next, take_in-next,
+   forward-next, forward_one-next)

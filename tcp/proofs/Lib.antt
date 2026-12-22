@@ -1,0 +1,24 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Transitions
+pub mod Bytes
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, lengths, elements
+from Rattle.tcp.specs use bits
+from RattleGenerated.Prelude use cond, eqb, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, refl
+from Prim.Native.Nat use suc, zero
+
+pub bits-next : (n f : ℕ) → 0 < f → bits n f ≡ cond (eqb n 0) 0 (1 + bits (n / 2) (f - 1))
+bits-next _ zero lt = absurd (omega only lt)
+bits-next n (suc f) _ = let b : suc f - 1 ≡ f = omega in rw b refl
+
+pub bits-zero : (f : ℕ) → bits 0 f ≡ 0
+bits-zero zero = refl
+bits-zero (suc f) = refl
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, bits-next, bits-zero)

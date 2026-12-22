@@ -1,0 +1,253 @@
+// Copyright 2026 The smoltcp-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! smoltcp's `PacketBuffer`: a ring of packets, each a header and its payload, over a ring buffer of bytes. A packet's
+//! payload never wraps around the end of the storage: where it would, the buffer first fills the rest of the storage
+//! with padding. The UDP and ICMP sockets keep their packets in it. Each function's contract is the definition of the
+//! same name in `packet/specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use smoltcp::IpAddress;
+use storage::RingBuffer;
+
+/// What a packet is kept with: the address and port of the other end, and the local address it went to. The ICMP
+/// socket uses the address only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Header {
+    pub addr: IpAddress,
+    pub port: u16,
+    pub local: Option<IpAddress>,
+}
+
+impl Model for Header {
+    ghost Value = { specs.Header };
+    ghost Header = { λ addr port local. record { addr = addr; port = port; local = local } };
+}
+
+/// The metadata of one packet: its size, and its header, or none for padding.
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct Slot {
+    size: usize,
+    header: Option<Header>,
+}
+
+impl Model for Slot {
+    ghost Value = { specs.Slot };
+    ghost Slot = { λ size header. record { size = size; header = header } };
+}
+
+/// A ring buffer of packets, as `smoltcp::storage::PacketBuffer`: `packets` places for metadata, and the payloads in
+/// the bytes of the storage.
+#[derive(Debug, Drop)]
+pub struct PacketBuffer {
+    slots: Vec<Slot>,
+    slot_read: usize,
+    slot_used: usize,
+    payload: RingBuffer,
+    ghost fits: { slot_used ≤ length slots × (0 < length slots → slot_read < length slots) × (length slots ≡ 0 → slot_read ≡ 0) },
+}
+
+impl Model for PacketBuffer {
+    ghost Value = { specs.Packets };
+    ghost PacketBuffer = {
+        λ slots slot_read slot_used payload. record { slots = slots; read = slot_read; used = slot_used; payload = payload }
+    };
+}
+
+impl PacketBuffer {
+    /// A buffer with room for `packets` packets, whose payloads go in `payload`.
+    #[total]
+    pub fn new(packets: usize, payload: Vec<u8>) -> PacketBuffer
+        ensures { result ≡ specs.new packets payload }
+    {
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut k: usize = 0;
+        while k < packets {
+            slots.push(Slot { size: 0, header: None });
+            k = k + 1;
+        }
+        PacketBuffer { slots, slot_read: 0, slot_used: 0, payload: RingBuffer::new(payload) }
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb self.now.used 0 }
+    {
+        self.slot_used == 0
+    }
+
+    #[total]
+    pub fn is_full(&self) -> bool
+        ensures { result ≡ eqb self.now.used (length self.now.slots) }
+    {
+        self.slot_used == self.slots.len()
+    }
+
+    #[total]
+    pub fn packet_capacity(&self) -> usize
+        ensures { result ≡ length self.now.slots }
+    {
+        self.slots.len()
+    }
+
+    #[total]
+    pub fn payload_capacity(&self) -> usize
+        ensures { result ≡ length self.now.payload.storage }
+    {
+        self.payload.capacity()
+    }
+
+    #[total]
+    pub fn payload_bytes_count(&self) -> usize
+        ensures { result ≡ self.now.payload.length }
+    {
+        self.payload.len()
+    }
+
+    /// Empties the buffer.
+    #[total]
+    pub fn reset(&mut self)
+        ensures { self.new ≡ specs.reset self.old }
+    {
+        self.payload.clear();
+        self.slot_read = 0;
+        self.slot_used = 0;
+    }
+
+    #[total]
+    fn slot_idx(&self, i: usize) -> usize
+        requires { i ≤ length self.now.slots }
+        ensures { result ≡ specs.s_index self.now i }
+        ensures inside { 0 < length self.now.slots → result < length self.now.slots }
+        ensures zero { length self.now.slots ≡ 0 → result ≡ 0 }
+    {
+        let len = self.slots.len();
+        if len > 0 { (self.slot_read + i) % len } else { 0 }
+    }
+
+    #[total]
+    fn push_slot(&mut self, slot: Slot)
+        requires { self.old.used < length self.old.slots }
+        ensures { self.new ≡ specs.push self.old slot }
+    {
+        let at = self.slot_idx(self.slot_used);
+        self.slots[at] = slot;
+        self.slot_used = self.slot_used + 1;
+    }
+
+    #[total]
+    fn pop_slot(&mut self)
+        requires { 0 < self.old.used }
+        ensures { self.new ≡ specs.pop self.old }
+    {
+        let len = self.slots.len();
+        self.slot_read = if len > 0 { (self.slot_read + 1) % len } else { 0 };
+        self.slot_used = self.slot_used - 1;
+    }
+
+    #[total]
+    fn front(&self) -> Slot
+        requires { 0 < self.now.used }
+        ensures { result ≡ specs.front self.now }
+    {
+        self.slots[self.slot_read]
+    }
+
+    #[total]
+    fn place(&mut self, data: &[u8], header: Header) -> bool
+        ensures { (self.new, result) ≡ specs.place self.old data.now header }
+    {
+        if self.slot_used == self.slots.len() {
+            return false;
+        }
+        self.push_slot(Slot { size: data.len(), header: Some(header) });
+        let _n = self.payload.enqueue_slice(data);
+        true
+    }
+
+    #[total]
+    fn enqueue_with(&mut self, data: &[u8], header: Header) -> bool
+        requires { self.old.used < length self.old.slots }
+        ensures { (self.new, result) ≡ specs.enqueue_with self.old data.now header }
+    {
+        let size = data.len();
+        let window = self.payload.window();
+        let contig = self.payload.contiguous_window();
+        if window < size {
+            return false;
+        }
+        if contig < size {
+            if window - contig < size {
+                return false;
+            }
+            self.push_slot(Slot { size: contig, header: None });
+            self.payload.enqueue_unallocated(contig);
+        }
+        self.place(data, header)
+    }
+
+    /// Queues a packet with these bytes, if there is room for its metadata and, in one piece, for its bytes. It gives
+    /// `false` when there isn't: then padding may have been queued, as the crate queues it.
+    #[total]
+    pub fn enqueue(&mut self, data: &[u8], header: Header) -> bool
+        ensures { (self.new, result) ≡ specs.enqueue self.old data.now header }
+    {
+        if self.payload.capacity() < data.len() || self.slot_used == self.slots.len() {
+            return false;
+        }
+        if self.payload.is_empty() {
+            self.payload.clear();
+        }
+        self.enqueue_with(data, header)
+    }
+
+    #[total]
+    fn dequeue_padding(&mut self)
+        ensures { self.new ≡ specs.unpadded self.old }
+    {
+        if self.slot_used > 0 {
+            let slot = self.front();
+            if slot.header.is_none() {
+                self.payload.dequeue_allocated(slot.size);
+                self.pop_slot();
+            }
+        }
+    }
+
+    /// The first packet, after the padding in front of it is gone. It stays in the buffer.
+    #[total]
+    pub fn peek(&mut self) -> Option<(Header, Vec<u8>)>
+        ensures { (self.new, result) ≡ specs.peek self.old }
+    {
+        self.dequeue_padding();
+        if self.slot_used == 0 {
+            return None;
+        }
+        let slot = self.front();
+        match slot.header {
+            None => None,
+            Some(h) => Some((h, self.payload.allocated(0, slot.size))),
+        }
+    }
+
+    /// Takes the first packet, after the padding in front of it, out of the buffer.
+    #[total]
+    pub fn dequeue(&mut self) -> Option<(Header, Vec<u8>)>
+        ensures { (self.new, result) ≡ specs.dequeue self.old }
+    {
+        self.dequeue_padding();
+        if self.slot_used == 0 {
+            return None;
+        }
+        let slot = self.front();
+        let bytes = self.payload.allocated(0, slot.size);
+        self.payload.dequeue_allocated(slot.size);
+        self.pop_slot();
+        match slot.header {
+            None => None,
+            Some(h) => Some((h, bytes)),
+        }
+    }
+}

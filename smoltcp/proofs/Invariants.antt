@@ -1,0 +1,58 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.smoltcp.crate.given use data_scalar-given, data-given, lane_sums-given, combine-given, options-given, impl-TcpRepr-emit-given
+from Rattle.smoltcp.specs use cols, weights, fold, combine as combined, walk, no_opts, zeros
+from RattleGenerated.Prelude use ℕ, None, drop, length, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌
+
+abbrev pub data_scalar {𝓁} : data_scalar-given {𝓁, _}
+data_scalar = record {
+  loop-i = λ now. (fold now.acc None (drop now.i now.bytes.now) ≡ fold 0 None now.bytes.now)
+                   × (now.i ≤ length now.bytes.now) × (now.n ≡ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub lane_sums {𝓁} : lane_sums-given {𝓁, _}
+lane_sums = record {
+  loop-c = λ now. (now.acc ≡ cols now.c now.bytes.now) × (now.c ≤ now.chunks);
+  loop-c-measure = λ now. now.chunks - now.c;
+}
+
+abbrev pub «data» {𝓁} : data-given {𝓁, _}
+«data» = record {
+  loop-j = λ now. (now.total + weights (now.j % 2) (drop now.j now.lanes) ≡ weights 0 now.lanes) × (now.j ≤ 32)
+                  × (now.total ≤ 1099511627776 * now.j) × (now.lanes ≡ cols now.chunks now.bytes.now)
+                  × (now.chunks ≡ now.n / 32) × (now.n ≡ length now.bytes.now) × (now.n < 536870912);
+  loop-j-measure = λ now. 32 - now.j;
+  loop-i = λ now. (now.total + weights (now.i % 2) (drop now.i now.bytes.now)
+                     ≡ weights 0 now.lanes + weights 0 (drop (32 * now.chunks) now.bytes.now))
+                  × (32 * now.chunks ≤ now.i) × (now.i ≤ now.n)
+                  × (now.total ≤ 35184372088832 + 65280 * (now.i - 32 * now.chunks))
+                  × (now.lanes ≡ cols now.chunks now.bytes.now)
+                  × (now.chunks ≡ now.n / 32) × (now.n ≡ length now.bytes.now) × (now.n < 536870912);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub combine {𝓁} : combine-given {𝓁, _}
+combine = record {
+  loop-w = λ now. combined now.acc now.w-iterator ≡ combined 0 now.checksums.now;
+}
+
+abbrev pub options {𝓁} : options-given {𝓁, _}
+options = record {
+  opts = λ now.
+    (walk now.fuel now.m.now now.i now.hl now.s ≡ walk (now.hl - 20) now.m.now 20 now.hl no_opts)
+    × (now.hl ≤ length now.m.now);
+  opts-measure = λ now. now.fuel;
+}
+
+abbrev pub impl-TcpRepr-emit {𝓁} : impl-TcpRepr-emit-given {𝓁, _}
+impl-TcpRepr-emit = record {
+  loop-z = λ now.
+    (zeros now.packet.old now.z (now.hl - now.z) ≡ zeros now.packet-initial.old now.c (now.hl - now.c))
+    × (now.c ≤ now.z) × (length now.packet.old ≡ length now.packet-initial.old) × (now.hl ≤ length now.packet.old);
+  loop-z-measure = λ now. now.hl - now.z;
+}

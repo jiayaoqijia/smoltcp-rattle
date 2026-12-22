@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "vector_test",
+    deps = [
+        "@rattle//library/std",
+        "//smoltcp:smoltcp",
+    ],
+    o3 = True,
+)
