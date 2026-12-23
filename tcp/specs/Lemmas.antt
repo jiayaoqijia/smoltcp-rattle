@@ -1,0 +1,9 @@
+-- Copyright 2026 The smoltcp-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The theorems that other crates may import, over the definitions of specs/Lib.antt. No contract rests on them.
+
+-- Every change of the state is an arc of RFC 9293: `process-step`, `dispatch-step`, `close-step`, with `rfc_step`.
+pub mod Transitions
+-- Where the bytes go: `recv-bytes`, `send-bytes`, `dispatch-bytes`, `process-grows`, `admit-window` and the rest.
+pub mod Bytes

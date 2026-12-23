@@ -25,7 +25,7 @@ from Rattle.tcp.specs use Sock, Outgoing, Tuple, seq_add, seq_diff, recv_slice, 
     probing, win_limit, Acked, check_in, check_ack, ack_range, challenge_ack_reply, admit, admit_in, admit_open,
     refused, trans, transition, take_ack, take_data, data_with, enqueued, after_trans, after_admit, after_check, process,
     fin_held, quash, acked, window_end, in_window, seq_gap, overlap_start, take_start, seq_min, seq_max
-from Rattle.tcp.crate.proofs.Transitions use bool-cases
+from Rattle.tcp.specs.Lemmas.Transitions use bool-cases
 from Rattle.smoltcp.types use IpAddress, Control, Psh, Syn, Fin, Rst
 from Rattle.smoltcp.types use None as Plain
 from Rattle.tcp.types use Closed, Listen, SynSent, SynReceived, Established, FinWait1, FinWait2, CloseWait, Closing,

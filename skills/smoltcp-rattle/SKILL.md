@@ -100,9 +100,9 @@ the same name, with the same fields.
 | `sock.process(now, iss, src, dst, &r, &p)` (TCP) | `(sock.new, result) ≡ process sock.old now iss src dst r.now p.now`, from `Rattle.tcp.specs` |
 | `sock.recv_slice(&mut d)`, `send_slice(&d)`, `dispatch(..)` | The same, with `recv_slice`, `send_slice`, `dispatch` |
 
-For TCP, `Rattle.tcp.crate.proofs.Bytes` and `.Transitions` have what the definitions mean: `recv-bytes`, `send-bytes`,
+For TCP, `Rattle.tcp.specs.Lemmas.Bytes` and `.Transitions` have what the definitions mean, for any crate to import: `recv-bytes`, `send-bytes`,
 `dispatch-bytes`, `process-grows`, `admit-window`, and `process-step` with the arcs of RFC 9293 in `rfc_step`. Cite
-them rather than unfolding `process`, which is long.
+them rather than unfolding `process`, which is long, as `shut` in [`example`](../../example) cites `close-step`.
 
 `X_into` is `(emit_X m r, Ok tt)` when the buffer is long enough, and `(m, Err Exhausted)` when it isn't, so a caller
 that checked the length can rewrite with `emit_X`, as [`example/src/main.rt`](../../example/src/main.rt) does.

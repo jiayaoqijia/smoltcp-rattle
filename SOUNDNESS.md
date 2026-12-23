@@ -13,12 +13,12 @@ definitions are in the `specs/Lib.antt` of `tcp`, `udp`, `icmp`, `packet` and `s
 can send, every call the program can make, at every time.
 
 **Every change of state that the peer or the clock causes is an arc of RFC 9293's diagram.** `process-step`,
-`dispatch-step` and `close-step` in [`tcp/proofs/Transitions.antt`](tcp/proofs/Transitions.antt) say that the state
+`dispatch-step` and `close-step` in [`tcp/lemmas/Transitions.antt`](tcp/lemmas/Transitions.antt) say that the state
 after `process`, `dispatch` or `close` is the state before it, the end of an arc of the diagram from it, CLOSED after a
 reset, or LISTEN from SYN-RECEIVED after a reset, as section 3.10.7.4 asks. `abort` goes to CLOSED. `listen` and
 `connect` start a connection from CLOSED, or from TIME-WAIT as the crate's do, which the diagram doesn't draw.
 
-**The bytes go where TCP says.** [`tcp/proofs/Bytes.antt`](tcp/proofs/Bytes.antt) proves these of the definitions:
+**The bytes go where TCP says.** [`tcp/lemmas/Bytes.antt`](tcp/lemmas/Bytes.antt) proves these of the definitions:
 
 - `recv-bytes`: `recv_slice` copies the front of the readable bytes, removes just those, and moves the next expected
   sequence number past them. `recv-refused`: it takes nothing when it may not receive.
