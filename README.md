@@ -214,8 +214,9 @@ pub fn process(&mut self, now: u64, iss: u32, src: IpAddress, dst: IpAddress, re
     ensures { (self.new, result) ≡ specs.process self.old now iss src dst repr.now payload.now }
 ```
 
-A definition that follows the code can follow its mistakes, so the proofs in
-[`tcp/proofs`](tcp/proofs) say what the definitions mean, in terms that don't depend on how the code is written. The
+A definition that follows the code can follow its mistakes, so the theorems in
+[`tcp/lemmas`](tcp/lemmas), which other crates import as `Rattle.tcp.specs.Lemmas.Transitions` and `.Bytes`, say what
+the definitions mean, in terms that don't depend on how the code is written. The
 first is about states. `rfc_step a b` holds when the diagram of RFC 9293 has an arc from `a` to `b`, or when `b` is
 CLOSED, after a reset or an abort, or when `a` is SYN-RECEIVED and `b` is LISTEN, which section 3.10.7.4 asks for:
 
@@ -240,7 +241,7 @@ pub dispatch-bytes : (s : Sock) (now ip_mtu : ℕ) (has can : Bool) (o : Outgoin
 
 `carries` says that the payload is the queue's bytes from the place of its sequence number, or the one byte of a
 keep-alive. With `send-bytes`, `process-grows`, `admit-window` and `take_data-lands` in
-[`tcp/proofs/Bytes.antt`](tcp/proofs/Bytes.antt), these come to what a user of TCP relies on: the bytes that `recv`
+[`tcp/lemmas/Bytes.antt`](tcp/lemmas/Bytes.antt), these come to what a user of TCP relies on: the bytes that `recv`
 gives are the peer's stream, at those sequence numbers, once and in order, and the bytes that the peer is sent are the
 ones that were queued, at theirs.
 
@@ -417,7 +418,7 @@ help with the language and its proofs, so install them too.
 ```
 smoltcp/            the wire formats and the checksum: src, specs, proofs
 storage/            the ring buffer and the assembler
-tcp/                the TCP socket, and in tcp/proofs the proofs about states and bytes
+tcp/                the TCP socket, and in tcp/lemmas the theorems about states and bytes
 packet/             the packet buffer of the UDP and ICMP sockets
 udp/, icmp/         the UDP and ICMP sockets
 iface/              the interface, the Device trait and the loopback device

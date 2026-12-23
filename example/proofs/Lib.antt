@@ -3,4 +3,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.example.crate.needs use shut-returns-goal
+from Rattle.tcp.specs.Lemmas.Transitions use close-step
+
+-- A closed socket's state follows by an arc of RFC 9293, by the library's theorem.
+pub shut-returns {𝓁} : shut-returns-goal {𝓁}
+shut-returns known = rw known.close.ensures.value (close-step known.args.sock.old)
 pub ruleset default_tactic = (auto)

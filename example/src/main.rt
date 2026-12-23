@@ -13,6 +13,15 @@ use packet::PacketBuffer;
 use udp::{IpEndpoint, IpListenEndpoint, UdpMetadata};
 
 ghost { from Rattle.smoltcp.specs use Icmpv4Repr as Echo, parse_icmpv4, emit_icmpv4 };
+ghost { from Rattle.tcp.specs use rfc_step };
+
+/// Closes a TCP socket. Its new state follows the old one by an arc of RFC 9293: the proof cites the library's
+/// theorem `close-step`.
+pub fn shut(sock: &mut tcp::Socket)
+    ensures { rfc_step sock.old.state sock.new.state ≡ true }
+{
+    sock.close()
+}
 
 /// Turns an ICMPv4 echo request into its reply, in the same buffer. The contract says that `true` means the bytes
 /// were a valid request, and are now what the emitter writes for the reply with the same identifier and number.
@@ -85,6 +94,8 @@ fn main() {
     let mut iface = Interface::new(Medium::Ethernet, 0x020000000001, 7, 0).unwrap();
     iface.add_ipv4_addr(ME, 24);
     println!("tcp: {}", String::from_utf8(tcp_echo(&mut iface, &mut device)).unwrap());
+    let mut spare = tcp::Socket::new(vec![0u8; 64], vec![0u8; 64]).unwrap();
+    shut(&mut spare);
 
     // A UDP socket on port 7, and one that sends to it.
     let mut sockets = SocketSet::new();

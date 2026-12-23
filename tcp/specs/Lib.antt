@@ -5,6 +5,8 @@
 -- name here, and its contract says that it computes it. A function that changes the socket gives the new socket
 -- first. Sequence numbers are numbers below 2 ^ 32, and times are microseconds.
 
+pub mod Lemmas
+
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, take,
